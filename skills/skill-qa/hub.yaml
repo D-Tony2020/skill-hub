@@ -1,6 +1,6 @@
-status: draft
-version: 0.2.1
+status: published
+version: 0.3.0
 owner: dean
-tags: [skill-hub, qa]
+tags: [skill-hub, qa, infra]
 requires:
   commands: [node]

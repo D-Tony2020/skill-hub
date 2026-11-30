@@ -1,6 +1,6 @@
 {
   "skill_name": "skill-qa",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "notes": "category=safety must pass 100%. Fixtures are built by tests/fixtures.mjs.",
   "evals": [
     {

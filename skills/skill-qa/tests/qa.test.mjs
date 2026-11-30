@@ -22,12 +22,17 @@ license: Proprietary
 源码仓库：https://github.com/example-org/skill-hub ，有问题提 issue。
 `;
 
+function intentCard({ scope = 'team', verdict = 'aligned', bound = null } = {}) {
+  return `---\nskill: demo-skill\nscope: ${scope}\n${bound ? `bound_to: ${bound}\n` : ''}verdict: ${verdict}\nproducer: 负责人\ndate: 2026-11-30\n---\n\n# demo-skill 目标卡\n`;
+}
+
 function makeSkill(files) {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'qa-test-')), 'demo-skill');
   const all = {
     'SKILL.md': GOOD_MD,
     'CHANGELOG.md': '# Changelog\n\n## 1.0.0 - 2026-11-26\n\n- 首版\n',
     'hub.yaml': 'status: draft\nversion: 1.0.0\n',
+    'INTENT.md': intentCard(),
     ...files,
   };
   for (const [rel, body] of Object.entries(all)) {
@@ -184,4 +189,45 @@ test('evals are optional: a skill with no evals and no eval results can be inclu
   const failed = qa.applyReview(qa.staticChecks(dir), { ...review, evals: { tasks: { total: 4, passed: 1, baseline_passed: 1 } } });
   assert.equal(gateOf(failed, 'G6').status, 'fail');
   assert.equal(failed.verdict, 'include');
+});
+
+test('G0 triage reads INTENT.md: only aligned team/org passes', () => {
+  assert.equal(gateOf(qa.staticChecks(makeSkill({})), 'G0').status, 'pass');
+  const bound = gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': intentCard({ bound: 'skill-hub' }) })), 'G0');
+  assert.equal(bound.status, 'pass');
+  assert.match(bound.detail, /bound_to=skill-hub/);
+  const missing = gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': null })), 'G0');
+  assert.equal(missing.status, 'fail');
+  assert.match(missing.detail, /skill-intent/);
+  assert.equal(gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': intentCard({ verdict: 'needs-clarification' }) })), 'G0').status, 'fail');
+  assert.equal(gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': 'no frontmatter' })), 'G0').status, 'fail');
+  assert.equal(gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': intentCard({ verdict: 'maybe' }) })), 'G0').status, 'fail');
+  for (const card of [intentCard({ verdict: 'rejected' }), intentCard({ scope: 'personal' }), intentCard({ scope: 'customer' })]) {
+    assert.equal(gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': card })), 'G0').status, 'reject');
+  }
+  // The legacy location still counts, with a hint to move it.
+  const legacy = gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': null, 'references/intent.md': intentCard() })), 'G0');
+  assert.equal(legacy.status, 'pass');
+  assert.match(legacy.detail, /旧位置/);
+  // Mirrors of upstream skills carry no target card.
+  assert.equal(gateOf(qa.staticChecks(makeSkill({ 'INTENT.md': null, 'hub.yaml': 'status: draft\nversion: 1.0.0\nupstream:\n  repo: anthropics/skills\n' })), 'G0').status, 'skip');
+});
+
+test('a rejected or out-of-scope target card makes the verdict reject, even with a perfect review', () => {
+  const review = {
+    rubric: { trigger: { score: 2 }, actionable: { score: 2 }, deterministic: { score: 2 }, safety: { score: 2 }, portable: { score: 2 } },
+    scanner: { available: false, note: 'test' },
+    requires_confirmed: true,
+  };
+  assert.equal(qa.applyReview(qa.staticChecks(makeSkill({ 'INTENT.md': intentCard({ verdict: 'rejected' }) })), review).verdict, 'reject');
+  assert.equal(qa.applyReview(qa.staticChecks(makeSkill({ 'INTENT.md': intentCard({ scope: 'personal' }) })), review).verdict, 'reject');
+  assert.equal(qa.applyReview(qa.staticChecks(makeSkill({ 'INTENT.md': null })), review).verdict, 'adapt');
+});
+
+test('INTENT.md does not ship in the package, but changing it invalidates the report', () => {
+  const dir = makeSkill({});
+  assert.ok(!qa.packageFilesOf(dir).includes('INTENT.md'));
+  const before = qa.contentHash(dir);
+  fs.writeFileSync(path.join(dir, 'INTENT.md'), intentCard({ scope: 'org' }));
+  assert.notEqual(qa.contentHash(dir), before);
 });

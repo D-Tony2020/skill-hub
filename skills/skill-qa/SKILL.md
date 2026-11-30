@@ -8,7 +8,7 @@ license: Proprietary
 
 任何进入 Skill Hub 的 Skill 都必须先过这一关。检查在**用户手里的完整源码**上做，因为仓库和云端拿到的经常是残缺副本：claude.ai 同步下来的通常只有 SKILL.md。
 
-本 Skill 的规范依据是《可分发 Skill 规范》：<https://claude.ai/artifact/BTAVqYxACPxLa7KQCk5Cwk>。门禁编号（G1–G16、S1–S4、R1）与规范一一对应。
+本 Skill 的规范依据是《可分发 Skill 规范》：<https://claude.ai/artifact/BTAVqYxACPxLa7KQCk5Cwk>。门禁编号（G1–G16、S1–S4、R1）与规范一一对应；G0 是质检前的意图分诊，读 skill-intent 写的 `INTENT.md`。
 
 "可分发"的意思是：换一个黑湖同事、换一个项目装上就能用，而不只是作者自己能用。所以除了结构和安全，还要查两件事：**G15 个人化耦合**（作者姓名、个人路径、个人分支前缀、邮箱写死在 Skill 里），**G16 配置清单**（凡是因人因项目而异的值，都要做成状态位，写进 `config.schema.json`，由 Skill 在首次使用时推断并请用户确认）。
 
@@ -28,8 +28,9 @@ license: Proprietary
 
 ## 流程
 
-先在用户面前列出这 8 步，再逐步做。每一步的结果要给证据（命令输出、文件行号），不凭印象下结论。
+先在用户面前列出这 9 步，再逐步做。每一步的结果要给证据（命令输出、文件行号），不凭印象下结论。
 
+0. **意图分诊**（G0）：看 Skill 根目录有没有 `INTENT.md`。没有，或结论不是 aligned，就停下，交给 skill-intent 和生产者对齐，不往下质检；结论是 rejected、或分发范围不是 team / org（一期 Hub 只收这两种），结论直接是"不收录"，退回生产者。`bound_to` 写了平台名的是平台绑定的基建 Skill，在报告里注明。官方镜像（hub.yaml 有 upstream）跳过本步。
 1. **定位完整源码**。问清目录。如果 SKILL.md 提到 `scripts/`、`references/` 但目录里没有，或者路径在 `~/.claude/skills/synced/`、插件缓存下，就停下来，请用户提供完整源码，不要拿残缺副本继续检查。
 2. **静态门禁**：`QA check <目录>`，逐条看"未通过"和"待确认"。修法见 [references/fixes.md](references/fixes.md)。修改用户的文件之前先说明改什么，用户同意了再改。改完重跑。
 3. **可分发化改造**（G15/G16 没过时）：按 [references/config-schema.md](references/config-schema.md) 盘点耦合点，把每个值归到固定、预设、实例、角色四层，人名改成角色，个人值改成状态位，写 `config.schema.json` 和首次引导。命名类的值（分支前缀、目录名、账号）是**开放槽位**：不带默认值，运行时推断一个建议值，问用户确认，可自定义。环境前提（操作系统、网络拓扑、依赖的外部系统）写进 SKILL.md 开头的「适用前提」，不满足时第一步就告诉用户不适用。改动先给用户看清单，同意后再改；这一步通常要升主版本号。
@@ -56,9 +57,9 @@ license: Proprietary
 | 结论 | SkillHub 分级 | 条件 | 下一步 |
 | --- | --- | --- | --- |
 | 可分发 | include | 所有阻断项通过 | 导入，提 PR |
-| 需修改 | adapt | 有阻断项未通过 | 修完重跑 |
+| 需修改 | adapt | 有阻断项未通过（包括没有目标卡、目标卡需澄清） | 修完重跑 |
 | 暂缓 | hold | 有阻断项还没结论（多半是评分表、依赖确认或扫描处置没填） | 补齐重跑 |
-| 不收录 | reject | 评分"安全"为 0，或判定不该进 Hub（与已有 Skill 重复、没有实际用途） | 由负责人决定 |
+| 不收录 | reject | 目标卡结论是 rejected 或范围不是 team/org，评分"安全"为 0，或判定不该进 Hub（与已有 Skill 重复、没有实际用途） | 退回生产者，由负责人决定 |
 
 ## 铁律
 

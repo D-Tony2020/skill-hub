@@ -40,7 +40,7 @@
       "name": "hub-starter",
       "source": "./skills/hub-starter",
       "description": "把一个人接入团队的 Skill Hub（SkillHub）：装好 SkillHub CLI、用设备码登录、一次装齐基建套件（写 Skill、意图对齐、质检、上架、安装、反馈的全套工具），按角色补齐作者要的仓库和 Git 配置，最后自检。用户说\"帮我接入 Skill Hub\"\"我是新来的，怎么用 Hub\"\"装一下基建 Skill\"\"配置 skillhub\"\"Hub 连不上 / 登录过期了\"\"换了电脑重新接入\"，或第一次提到团队 Skill Hub、技能看板时使用。它是 Skill Hub 生命周期的第 0 步；已接入后要找或装某个具体 Skill，用 skillhub-cli；要发布或运维 Hub，用 skill-hub-ops。",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "skills": [
         "."
       ],
@@ -105,6 +105,20 @@
         "skill-hub",
         "infra",
         "intent"
+      ]
+    },
+    {
+      "name": "skill-qa",
+      "source": "./skills/skill-qa",
+      "description": "检查一个 Skill 是否达到\"可分发\"级别，在导入 Skill Hub 之前跑。它默认只做静态分析：结构门禁、安全扫描（与 SkillHub 同款）和评分表，评测是可选项；给出\"可分发 / 需修改 / 暂缓 / 不收录\"的结论，并在 Skill 目录里写一份带内容哈希的 QA_REPORT.md。只有结论是\"可分发\"、且哈希与当前内容一致，hub import 才会接收。用户说\"检查这个 skill 能不能上 Hub\"\"上传前审一下\"\"给这个 skill 做质检/验收\"\"这个 skill 可以分发吗\"\"导入前先过一遍规范\"，或提到 skill-qa、可分发规范、验收门禁时使用。不用于从零写新 Skill（用 skill-creator），也不用于导入、发布或安装（用 skill-hub-ops）。",
+      "version": "0.3.0",
+      "skills": [
+        "."
+      ],
+      "keywords": [
+        "skill-hub",
+        "qa",
+        "infra"
       ]
     }
   ]

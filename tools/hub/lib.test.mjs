@@ -190,7 +190,7 @@ test('import brings a folder in as a draft, drops plugin.json and keeps VERSION'
 test('bump raises VERSION and hub.yaml consistently and opens a changelog entry', () => {
   const root = makeRepo({
     withfile: { 'SKILL.md': md('withfile'), VERSION: '1.2.3\n', 'hub.yaml': 'status: published\n', 'CHANGELOG.md': '# Changelog\n\n## 1.2.3 - 2026-01-01\n\n- old\n' },
-    inhub: { 'SKILL.md': md('inhub'), 'hub.yaml': 'status: draft # keep\nversion: 0.1.0\n' },
+    inhub: { 'SKILL.md': md('inhub'), 'hub.yaml': `status: draft # keep\nversion: 0.1.0\ntags: [a, b]\nnotes: ${'长说明'.repeat(30)}\n` },
   });
   const [inhub, withfile] = loadSkills(root);
   assert.equal(bumpSkill(withfile, 'minor', 'new thing', '2026-11-25'), '1.3.0');
@@ -201,6 +201,8 @@ test('bump raises VERSION and hub.yaml consistently and opens a changelog entry'
   const hubText = fs.readFileSync(path.join(inhub.dir, 'hub.yaml'), 'utf8');
   assert.match(hubText, /version: 1\.0\.0/);
   assert.match(hubText, /# keep/);
+  assert.match(hubText, /tags: \[a, b\]/, 'flow lists keep their spacing');
+  assert.match(hubText, /^notes: \S+$/m, 'long scalars are not folded onto a second line');
   assert.throws(() => nextVersion('1.0.0', 'huge'), /bump takes/);
   assert.equal(nextVersion('1.0.0', '3.1.4'), '3.1.4');
 });

@@ -1,5 +1,21 @@
 {
-  "$comment": "Auto-merge policy read by `node tools/hub/cli.mjs policy` (the policy-gate CI job). Changing this file is itself a human-only change.",
-  "autoMergeAuthors": ["D-Tony2020", "claude[bot]"],
-  "humanOnlyPaths": [".github/**", "tools/hub/policy.mjs", "tools/hub/publish-local.mjs", "package.json", "package-lock.json"]
+  "$comment": "No-human policy (Dean 2026-11-30: remove all human review). Read by `node tools/hub/cli.mjs policy` in the policy-gate CI job. Every outcome is automatic: merge, wait for the reviewer agent, or reject. Nothing escalates to a person; people are only notified. This file is itself a guardrail path.",
+  "version": 2,
+  "autoMergeAuthors": ["D-Tony2020", "claude[bot]", "hub-bot", "github-actions[bot]"],
+  "reviewerAgents": ["hub-reviewer"],
+  "guardrailPaths": [
+    ".github/**",
+    "tools/hub/policy.mjs",
+    "tools/hub/publish-local.mjs",
+    "tools/hub/cli.mjs",
+    "package.json",
+    "package-lock.json",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "agentApprover": "hub-agent",
+  "autoExceptionRules": ["COMMAND_INJECTION_JS_CHILD_PROCESS"],
+  "minExceptionReason": 40,
+  "auditLog": "audit/decisions.jsonl",
+  "auditFields": ["ts", "actor", "action", "target", "rule", "evidence", "rollback"]
 }

@@ -25,7 +25,7 @@ import {
 import { reportStatus, staticChecks, VERDICTS } from '../../skills/skill-qa/scripts/qa.mjs';
 import { readIntent, initIntent } from '../../skills/skill-intent/scripts/intent.mjs';
 import { suiteReport, syncUpstream, scaffoldSkill } from './chain.mjs';
-import { loadPolicy, evaluate } from './policy.mjs';
+import { loadPolicy, evaluate, checkAuditLog } from './policy.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MANIFEST = path.join(ROOT, '.claude-plugin', 'marketplace.json');
@@ -281,23 +281,33 @@ function baseVersionOf(base, name) {
 
 function policyCmd(json) {
   const base = flag('--base');
-  if (!base) { console.error('usage: policy --base <ref> [--author <login>] [--json]'); return 2; }
+  if (!base) { console.error('usage: policy --base <ref> [--author <login>] [--approvers a,b] [--json]'); return 2; }
   const author = flag('--author') ?? process.env.PR_AUTHOR ?? '';
+  const approvers = (flag('--approvers') ?? process.env.PR_APPROVERS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  const policy = loadPolicy(ROOT);
   const files = git('diff', '--name-only', `${base}...HEAD`).split('\n').filter(Boolean);
   const pkgChanged = new Set(files.filter((f) => !NON_PACKAGE.test(f)).map((f) => f.match(/^skills\/([^/]+)\//)?.[1]).filter(Boolean));
   const names = [...new Set(files.map((f) => f.match(/^skills\/([^/]+)\//)?.[1]).filter(Boolean))];
   const baseVersions = Object.fromEntries(names.map((n) => [n, baseVersionOf(base, n)]));
-  const r = evaluate({ files, author, policy: loadPolicy(ROOT), skills: loadSkills(ROOT), baseVersions, contentChangedFor: (n) => pkgChanged.has(n) });
+  let audit = null;
+  if (files.includes(policy.auditLog)) {
+    const b = spawnSync('git', ['show', `${base}:${policy.auditLog}`], { cwd: ROOT, encoding: 'utf8' });
+    const headFile = path.join(ROOT, policy.auditLog);
+    audit = checkAuditLog(b.status === 0 ? b.stdout : '', fs.existsSync(headFile) ? fs.readFileSync(headFile, 'utf8') : null, policy.auditFields);
+  }
+  const r = evaluate({ files, author, approvers, policy, skills: loadSkills(ROOT), baseVersions, contentChangedFor: (n) => pkgChanged.has(n), audit });
+  const label = { merge: 'AUTO-MERGE ALLOWED', 'needs-reviewer': 'WAITING FOR REVIEWER AGENT', reject: 'REJECTED' }[r.outcome];
   if (json) console.log(JSON.stringify(r, null, 2));
   else {
-    console.log(r.autoMerge ? 'policy: AUTO-MERGE ALLOWED' : 'policy: NEEDS A HUMAN');
+    console.log(`policy: ${label}${r.reviewedBy ? ` (guardrails reviewed by ${r.reviewedBy})` : ''}`);
     for (const s of r.skills) console.log(`  ${s.problems.length ? 'FAIL' : 'ok  '} ${s.name} ${s.status}${s.version ? ` v${s.version}` : ''}${s.note ? ` (${s.note})` : ''}`);
-    for (const b of r.blockers) console.log(`  - ${b}`);
+    for (const x of r.blockers) console.log(`  - ${x}`);
   }
   if (process.env.GITHUB_STEP_SUMMARY) {
-    const lines = [`### Policy gate: ${r.autoMerge ? 'auto-merge allowed' : 'needs a human'}`, '', ...r.skills.map((s) => `- ${s.problems.length ? '❌' : '✅'} \`${s.name}\` ${s.status}${s.version ? ` v${s.version}` : ''}`), ...r.blockers.map((b) => `- ${b}`)];
+    const lines = [`### Policy gate: ${label}`, '', ...r.skills.map((s) => `- ${s.problems.length ? '❌' : '✅'} \`${s.name}\` ${s.status}${s.version ? ` v${s.version}` : ''}`), ...r.blockers.map((x) => `- ${x}`)];
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${lines.join('\n')}\n`);
   }
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `outcome=${r.outcome}\nguarded=${r.guarded.length ? 'true' : 'false'}\n`);
   return r.autoMerge ? 0 : 1;
 }
 

@@ -14,7 +14,16 @@ import zipfile
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="sb-test-"))
-atexit.register(shutil.rmtree, TMP, ignore_errors=True)
+
+
+def _cleanup():
+    def force(func, path, _exc):   # Windows 上 .git 里的对象是只读的
+        os.chmod(path, 0o700)
+        func(path)
+    shutil.rmtree(TMP, onerror=force)
+
+
+atexit.register(_cleanup)
 os.environ.update({
     "SECOND_BRAIN_HOME": str(TMP / "home"),
     "AGENT_SESSIONS_HOME": str(TMP / "lake"),

@@ -201,13 +201,24 @@ def _sessions_section(cfg, date: str) -> tuple[list[str], list[str]]:
     conn = lake_db(home, readonly=True)
     lo, hi = day_bounds(date)
     out, ids = [], []
+    seen: set = set()   # fork 出来的会话会带着父会话的前几轮，同样的轮次只列一次
     try:
         for s in S.sessions_on(conn, date):
             if s["trigger"] in ("automation",):
                 continue
             ids.append(s["session_id"])
-            turns = conn.execute("SELECT id, ts, body FROM items WHERE container=? AND origin_updated>=? AND origin_updated<? ORDER BY id",
-                                 (s["session_id"], lo, hi)).fetchall()
+            rows = conn.execute("SELECT id, ts, body FROM items WHERE container=? AND origin_updated>=? AND origin_updated<? ORDER BY id",
+                                (s["session_id"], lo, hi)).fetchall()
+            turns, dup = [], 0
+            for t in rows:
+                key = (t["ts"], (t["body"] or "")[:300])
+                if key in seen:
+                    dup += 1
+                    continue
+                seen.add(key)
+                turns.append(t)
+            if dup:
+                out.append(f"（会话 {s['session_id'][:8]} 有 {dup} 轮和上面的会话相同，是 fork 带过来的，已省略）\n")
             card = Path(s["card_path"]).name if s["card_path"] else "无"
             out.append(f"#### {s['title']}\n- 会话：ev:claude/{s['session_id']}（{s['source']}，{s['trigger']}，项目 {s['project']}）"
                        f"\n- 时间：{s['started']} — {s['ended']}，当天 {len(turns)} 轮；工作目录 {s['cwd']}\n- 会话卡：{card}\n")

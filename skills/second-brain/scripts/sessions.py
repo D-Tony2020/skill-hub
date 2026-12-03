@@ -181,6 +181,9 @@ def clean_prompt(text: str) -> str:
     return text.strip()
 
 
+# 桌面端自动塞进来的用户侧消息，不是人说的话
+APP_EVENTS = ("[Request interrupted", "This session is being continued", "<side-sessions-event>",
+              "The summarized conversation included", "<ci-monitor-event>", "<task-notification>")
 RELAY = re.compile(r"^\s*<(?:relay|wake)(?:\s[^>]*)?>", re.S)
 NOTE = re.compile(r"<note>(.*?)</note>", re.S)
 
@@ -195,7 +198,7 @@ def classify_prompt(rec: dict, text: str) -> tuple[str | None, str]:
         inner = re.sub(r"\n\s+", "\n", inner).strip()
         return ("parent", "【协调会话交代】" + inner) if inner else (None, "")
     cleaned = clean_prompt(text)
-    if not cleaned or cleaned.startswith("[Request interrupted") or cleaned.startswith("This session is being continued"):
+    if not cleaned or cleaned.startswith(APP_EVENTS):
         return None, ""
     if kind == "peer":
         return "peer", cleaned

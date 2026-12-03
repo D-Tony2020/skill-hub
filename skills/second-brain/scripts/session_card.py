@@ -44,6 +44,20 @@ def _first_line(s: str, n: int = 160) -> str:
     return clip(s, n)
 
 
+def _short_path(p: str, cwd: str) -> str:
+    """会话目录下的文件写相对路径；Cowork 临时目录很长，缩成"工作区/…"。"""
+    pn, cn = p.replace("\\", "/"), (cwd or "").replace("\\", "/").rstrip("/")
+    if cn and pn.lower().startswith(cn.lower() + "/"):
+        return pn[len(cn) + 1:]
+    return rel_home(p)
+
+
+def _cwd_label(cwd: str) -> str:
+    if "scratch-workspaces" in (cwd or "").replace("\\", "/"):
+        return "Cowork 临时工作区"
+    return rel_home(cwd) or "—"
+
+
 def rule_card(sess: S.Session, turns: list) -> dict:
     owner_turns = [t for t in turns if t.trigger in ("human", "parent")]
     sec = {k: [] for k in CARD_KEYS}
@@ -62,7 +76,7 @@ def rule_card(sess: S.Session, turns: list) -> dict:
         for w in t.writes:
             m = re.match(r"(Write|Edit|MultiEdit|NotebookEdit) (.+?)(（\d+ 字）)?$", w["text"])
             if m:
-                p = rel_home(m.group(2))
+                p = _short_path(m.group(2), sess.cwd)
                 if p not in seen and "/Temp/" not in p and "\\Temp\\" not in m.group(2) and "scratchpad" not in p:
                     seen.add(p)
                     files.append(p)
@@ -199,7 +213,7 @@ def render_card(cfg: dict, repo: Path, sess: S.Session, turns: list, start: int,
     ]
     title = sanitize_for_brain(sess.title or "（无标题）", aliases).replace("\n", " ")
     meta = [f"# {title}", "",
-            f"- 日期：{day}；工作目录：{sanitize_for_brain(rel_home(sess.cwd), aliases) or '—'}"
+            f"- 日期：{day}；工作目录：{sanitize_for_brain(_cwd_label(sess.cwd), aliases)}"
             + (f"；分支 {sess.branch}" if sess.branch and sess.branch not in ("HEAD", "main", "master") else ""),
             f"- 原文：本机转录 `ev:claude/{sess.session_id}`（`sessions.py get {sess.session_id} --whole`）", ""]
     body = []

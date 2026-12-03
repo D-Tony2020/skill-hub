@@ -175,6 +175,7 @@ SYS_BLOCKS = re.compile(r"<system-reminder>.*?</system-reminder>|<artifact-conte
 
 def clean_prompt(text: str) -> str:
     text = SYS_BLOCKS.sub("", text or "")
+    text = re.sub(r"</?pasted_content[^>]*>", "", text)
     text = re.sub(r"<command-name>(.*?)</command-name>", r"\1", text)
     text = re.sub(r"<command-args>(.*?)</command-args>", r" \1", text, flags=re.S)
     return text.strip()

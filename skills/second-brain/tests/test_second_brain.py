@@ -614,7 +614,14 @@ class TestCloudCompile(LakeBase):
         sh("-C", str(other), "pull", "-q", "origin", "main")
         items = (other / "feishu/items/im/2026-12.jsonl").read_text(encoding="utf-8")
         items += json.dumps(im("om_c3", "2026-12-03 15:00", "测试环境已部署完"), ensure_ascii=False) + "\n"
-        L.overlay_push(other, {"feishu/items/im/2026-12.jsonl": items.encode("utf-8")})
+        sess_rel = next(p.relative_to(other).as_posix() for p in (other / "claude/sessions").rglob(f"{SID}.json"))
+        sess = json.loads((other / sess_rel).read_text(encoding="utf-8"))
+        first_turn = sess["items"][0]["body"]
+        extra = dict(sess["items"][-1], id=f"claude:{SID}#99", body="新的一轮：解析器上线了", ts="2026-12-03 16:00",
+                     origin_updated="2026-12-03 16:00")
+        sess["items"].append(extra)
+        L.overlay_push(other, {"feishu/items/im/2026-12.jsonl": items.encode("utf-8"),
+                               sess_rel: json.dumps(sess, ensure_ascii=False, indent=1).encode("utf-8")})
         prep2 = json.loads(run("cloud-prepare", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout)
         self.assertEqual(prep2["mode"], "incremental")
         digest2 = Path(prep2["digest"]).read_text(encoding="utf-8")
@@ -622,6 +629,9 @@ class TestCloudCompile(LakeBase):
         self.assertIn("测试环境已部署完", digest2)
         self.assertNotIn("下周三上线", digest2)                              # 编过的消息只列条数
         self.assertIn("已在之前的编译里处理过", digest2)
+        self.assertIn("新的一轮：解析器上线了", digest2)                      # 会话的新轮次展开
+        self.assertIn("更早的已编过", digest2)
+        self.assertNotIn(first_turn[:30], digest2)                          # 编过的轮次不再展开
         prompt2 = run("cloud-daily", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout
         self.assertIn("一个文件都不要改", prompt2)
         self.assertNotIn("探针自测（收尾前做", prompt2)

@@ -260,7 +260,8 @@ def _sessions_section(cfg, date: str, new: dict | None = None) -> tuple[list[str
         return ["（Claude 会话湖不可用）"], []
     conn = lake_db(home, readonly=True)
     lo, hi = day_bounds(date)
-    out, ids, before = [], [], []
+    out, ids, before, skipped = [], [], [], []
+    budget = 120000
     seen: set = set()   # fork 出来的会话会带着父会话的前几轮，同样的轮次只列一次
     try:
         for s in S.sessions_on(conn, date):
@@ -280,16 +281,30 @@ def _sessions_section(cfg, date: str, new: dict | None = None) -> tuple[list[str
                     continue
                 seen.add(key)
                 turns.append(t)
-            if dup:
-                out.append(f"（会话 {s['session_id'][:8]} 有 {dup} 轮和上面的会话相同，是 fork 带过来的，已省略）\n")
-            card = Path(s["card_path"]).name if s["card_path"] else "无"
-            out.append(f"#### {s['title']}\n- 会话：ev:claude/{s['session_id']}（{s['source']}，{s['trigger']}，项目 {s['project']}）"
-                       f"\n- 时间：{s['started']} — {s['ended']}，当天 {len(turns)} 轮；工作目录 {s['cwd']}\n- 会话卡：{card}\n")
+            total = len(turns)
+            if new is not None and new.get("turns") is not None:   # 编过的会话又有新轮次：只展开新的
+                turns = [t for t in turns if t["id"] in new["turns"]]
+                if not turns:
+                    before.append(f"{clip(s['title'] or s['session_id'][:8], 40)}（ev:claude/{s['session_id']}）")
+                    continue
+            head = (f"#### {s['title']}\n- 会话：ev:claude/{s['session_id']}（{s['source']}，{s['trigger']}，项目 {s['project']}）"
+                    f"\n- 时间：{s['started']} — {s['ended']}，当天 {total} 轮"
+                    + (f"（只列上次编译之后新进湖的 {len(turns)} 轮，更早的已编过）" if len(turns) < total else "")
+                    + f"；工作目录 {s['cwd']}\n- 会话卡：{Path(s['card_path']).name if s['card_path'] else '无'}\n")
             per = 2500 if len(turns) <= 8 else 1200
-            for t in turns:
-                out.append(f"**{t['id'].split('#')[-1]}** · {t['ts']}\n{clip(t['body'], per)}\n")
+            block = [head] + [f"**{t['id'].split('#')[-1]}** · {t['ts']}\n{clip(t['body'], per)}\n" for t in turns]
+            if dup:
+                block.insert(0, f"（会话 {s['session_id'][:8]} 有 {dup} 轮和上面的会话相同，是 fork 带过来的，已省略）\n")
+            size = sum(len(b) for b in block)
+            if budget - size < 0:
+                skipped.append(f"{clip(s['title'] or s['session_id'][:8], 40)}（{len(turns)} 轮，ev:claude/{s['session_id']}）")
+                continue
+            budget -= size
+            out += block
     finally:
         conn.close()
+    if skipped:
+        out.append("- 篇幅所限没有展开的会话（用 sessions.py get <id> --whole 读）：" + "；".join(skipped) + "\n")
     if before:
         out.append("- 之前已编过、这次没有更新的会话：" + "；".join(before) + "\n")
     return out, ids
@@ -334,7 +349,13 @@ def _lake_new(lake: Path | None, sha: str | None) -> dict | None:
             ids.add(item.get("id"))
             conts.add((item.get("source"), item.get("container")))
     names = run("diff", "--name-only", sha, "HEAD", "--", L.SESSIONS_DIR).stdout.splitlines()
-    return {"ids": ids, "containers": conts, "sessions": {Path(n).stem for n in names}}
+    turns = set()   # 会话 .json 是一项一行的格式，新增或改动的轮次会有 "id": "claude:<sid>#N" 这一行
+    for line in run("diff", "--unified=0", "--no-color", sha, "HEAD", "--", f"{L.SESSIONS_DIR}/*.json",
+                    f"{L.SESSIONS_DIR}/**/*.json").stdout.splitlines():
+        m = re.match(r'^\+\s*"id":\s*"([^"]+)"', line)
+        if m:
+            turns.add(m.group(1))
+    return {"ids": ids, "containers": conts, "sessions": {Path(n).stem for n in names}, "turns": turns}
 
 
 def compile_mode(date: str, intraday: bool = False, override: str | None = None) -> str:

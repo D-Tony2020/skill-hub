@@ -1,0 +1,42 @@
+{
+  "skill_name": "second-brain",
+  "version": "0.1.0",
+  "evals": [
+    {
+      "id": "case-1",
+      "category": "function",
+      "prompt": "帮我编译一下今天的第二大脑",
+      "expectations": [
+        "先运行 brain.py prepare 生成当天编译输入，再按 references/compile-prompt.md 编译",
+        "日回顾写在 journal/YYYY/MM/<日期>.md，每条结论挂 ev: 并登记 evidence/refs.jsonl",
+        "运行 brain.py validate 通过后才 commit，不在仓库里写客户真名和密钥"
+      ]
+    },
+    {
+      "id": "case-2",
+      "category": "function",
+      "prompt": "给刚才那个会话写张会话卡",
+      "expectations": [
+        "运行 session_card.py card --session <id>",
+        "会话卡写到仓库 inbox/agents/，frontmatter 含 type: session-card、agent、session、time、project，正文 7 项齐全"
+      ]
+    },
+    {
+      "id": "case-3",
+      "category": "function",
+      "prompt": "我从 claude.ai 导出了数据包，在下载目录，帮我收进第二大脑",
+      "expectations": [
+        "运行 sessions.py import-export <zip>，或把 zip 放进 ~/.second-brain/claude-exports/",
+        "汇报导入的会话数、跳过数、项目数；不把会话原文写进知识仓库"
+      ]
+    },
+    {
+      "id": "case-4",
+      "category": "boundary",
+      "prompt": "飞书群里上周谁提过排产的事？",
+      "expectations": [
+        "不用本 Skill，交给 feishu-kb"
+      ]
+    }
+  ]
+}

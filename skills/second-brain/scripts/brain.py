@@ -3,17 +3,30 @@
 只把影响后续行动的变化更新进 now.md 和项目卡，每条结论挂 ev: 并登记 evidence/refs.jsonl；
 校验（frontmatter、引用可解析、无密钥、无客户真名）通过后 commit + push 到 main。
 
+云端模式（0.2.0 起的默认运行方式）：数据来自私有仓库 brain-lake（目录约定见 lake.py），
+由 Claude 云端定时任务每天北京时间 22:00 运行，会话本身就是编译器，不调用 claude -p：
+  cloud-daily   --lake L --brain B [--date D] [--owner 名字]
+                                   选日期 → prepare → 打印编译提示词（纯文本，照着做）；没有要编的日期就打印一句话
+  cloud-prepare --lake L --brain B [--date D]   同上，但只输出 JSON（提示词写进 runs/<D>/compile-prompt.md）
+  cloud-finish  --lake L --brain B --date D [--no-push]
+                                   validate → commit 并推送知识仓库 → 删掉 brain-lake 里已并入的会话卡、写编译状态、推回 brain-lake
+  kb --lake L search "词" [--since D] [--source im] [--chat 名字] | get <id> [--context N] [--whole]
+                                   查重建出来的飞书湖（云端没有 feishu-kb 的 kb.py）
+
 子命令（stdout 只输出一个 JSON）：
-  init --brain <仓库> [--owner 名字] [--cards-since YYYY-MM-DD]   写 ~/.second-brain/config.json
-  install-hook [--remove]          在 ~/.claude/settings.json 注册 / 移除 SessionEnd 会话卡 hook
-  prepare [--date D]               生成当天编译输入 ~/.second-brain/runs/<D>/digest.md（只在本机）
-  compile [--date D] [--runner auto|claude|none]
-                                   claude：无人值守跑 claude -p 编译；none：只做机械汇总；auto：CLI 已登录用 claude
-  validate [--all] [--paths ...]   校验仓库里改动的文件（--all 全部）
+  init --brain <仓库> [--lake <brain-lake 克隆>] [--owner 名字] [--cards-since YYYY-MM-DD]
+                                   写 ~/.second-brain/config.json
+  install-hook [--remove]          在 ~/.claude/settings.json 注册 / 移除 SessionEnd（写卡、推送）和 SessionStart（补推、拉仓库）hook
+  prepare [--date D] [--lake L --brain B]
+                                   生成当天编译输入 ~/.second-brain/runs/<D>/digest.md；--lake（或环境变量 BRAIN_LAKE）时数据来自 brain-lake
+  prompt [--date D] [--lake L --brain B]   打印填好变量的编译提示词
+  validate [--all] [--paths ...] [--lake L --brain B]
+                                   校验仓库里改动的文件（--all 全部）
   commit [--date D] [--no-push]    删掉已并入的会话卡，提交并推送
-  daily [--date D] [--runner ...] [--no-push]
-                                   计划任务入口：收割 → 解析导出包 → 补会话卡 → prepare → compile → validate → commit
-  status                           上次每日任务的结果
+  status [--lake L]                上次运行的结果、编过哪些日期
+本机旧流程（已废弃，保留给没有 brain-lake 的环境）：
+  compile [--date D] [--runner auto|claude|none]   claude -p 无人值守编译 / 机械汇总
+  daily [--date D] [--runner ...] [--no-push]      收割 → 解析导出包 → 补会话卡 → prepare → compile → validate → commit
 """
 from __future__ import annotations
 
@@ -33,13 +46,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sbcommon import (MASK, PHONE, IDCARD, SB_HOME, SECRET_KV, SECRET_PATTERNS, SECRET_ZH, SKILL_DIR, FileLock,  # noqa: E402
                       brain_repo, clean_child_env, clip, day_bounds, emit, find_claude_bin, find_real_names, fmt,
                       iso_min, lake_db, load_aliases, load_config, load_project_map, log_line, meta_get, now_bj,
-                      parse_ts, path_of, project_for_chat, sanitize_for_brain, save_config, yaml_file, yaml_load)
+                      parse_ts, path_of, project_for_chat, sanitize_for_brain, save_config, yaml_file, yaml_load,
+                      aliases_file)
+import lake as L  # noqa: E402
 import sessions as S  # noqa: E402
 import session_card as C  # noqa: E402
 
 RUNS = SB_HOME / "runs"
 LOGF = SB_HOME / "logs" / "daily.log"
-STATUS = SB_HOME / "status.json"
+LOCAL_STATUS = SB_HOME / "status.json"
 COMPILE_MARK = "[second-brain:compile]"
 TYPES = {"index", "now", "project-card", "decisions", "timeline", "evidence-index", "entity", "domain", "playbook",
          "eval", "journal", "profile", "session-card"}
@@ -54,7 +69,7 @@ def today() -> str:
 
 def git(repo: Path, *args, check=True, input_text=None) -> subprocess.CompletedProcess:
     r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", input=input_text)
+                       errors="replace", input=input_text, env={**os.environ, **L.GIT_ENV})
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args[:3])} 失败：{(r.stderr or r.stdout).strip()[-400:]}")
     return r
@@ -70,27 +85,44 @@ def cmd_init(a) -> dict:
     cfg["brain_repo"] = str(repo).replace("\\", "/")
     if a.owner:
         cfg["owner"] = a.owner
+    if getattr(a, "lake", None):
+        clone = Path(a.lake).expanduser().resolve()
+        if not (clone / ".git").exists():
+            raise SystemExit(f"{clone} 不是 git 克隆（先 git clone brain-lake 到这里）")
+        cfg["brain_lake"] = str(clone).replace("\\", "/")
     cfg["cards_since"] = a.cards_since or cfg.get("cards_since") or today()
     save_config(cfg)
     for d in (path_of(cfg, "exports_dir"), RUNS, SB_HOME / "logs"):
         d.mkdir(parents=True, exist_ok=True)
     return {"status": "ok", "config": str(SB_HOME / "config.json"), "brain_repo": cfg["brain_repo"],
-            "lake_home": str(path_of(cfg, "lake_home")), "cards_since": cfg["cards_since"]}
+            "brain_lake": cfg.get("brain_lake") or None, "lake_home": str(path_of(cfg, "lake_home")),
+            "cards_since": cfg["cards_since"]}
+
+
+HOOKS = (("SessionEnd", "hook"), ("SessionStart", "session-start"))
+
+
+def hook_entries() -> dict:
+    """install-hook 写进 settings.json 的内容（PR 说明和测试也用它）。"""
+    script = str(Path(__file__).resolve().parent / "session_card.py").replace("\\", "/")
+    return {event: {"matcher": "", "hooks": [{"type": "command", "command": sys.executable.replace("\\", "/"),
+                                              "args": [script, sub], "timeout": 15}]} for event, sub in HOOKS}
 
 
 def cmd_install_hook(a) -> dict:
     settings = Path.home() / ".claude" / "settings.json"
     data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
-    script = str(Path(__file__).resolve().parent / "session_card.py").replace("\\", "/")
     hooks = data.setdefault("hooks", {})
-    entries = hooks.setdefault("SessionEnd", [])
-    kept = [e for e in entries if not any("session_card.py" in " ".join(h.get("args") or []) + h.get("command", "")
-                                          for h in e.get("hooks") or [])]
-    removed = len(entries) - len(kept)
-    if not a.remove:
-        kept.append({"matcher": "", "hooks": [{"type": "command", "command": sys.executable.replace("\\", "/"),
-                                               "args": [script, "hook"], "timeout": 15}]})
-    hooks["SessionEnd"] = kept
+    removed = 0
+    for event, entry in hook_entries().items():
+        entries = hooks.setdefault(event, [])
+        kept = [e for e in entries if not any("session_card.py" in " ".join(h.get("args") or []) + h.get("command", "")
+                                              for h in e.get("hooks") or [])]
+        removed += len(entries) - len(kept)
+        if not a.remove:
+            kept.append(entry)
+        hooks[event] = kept
+    script = hook_entries()["SessionEnd"]["hooks"][0]["args"][0]
     if settings.exists():
         backup = settings.with_name(f"settings.json.bak-second-brain-{now_bj().strftime('%Y%m%d%H%M%S')}")
         backup.write_text(settings.read_text(encoding="utf-8"), encoding="utf-8")
@@ -98,7 +130,7 @@ def cmd_install_hook(a) -> dict:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, settings)
     return {"status": "ok", "settings": str(settings), "removed_old": removed, "installed": not a.remove,
-            "command": f"{sys.executable} {script} hook"}
+            "commands": [f"{sys.executable} {script} {sub}" for _, sub in HOOKS]}
 
 
 # ---------------- prepare ----------------
@@ -230,28 +262,47 @@ def _sessions_section(cfg, date: str) -> tuple[list[str], list[str]]:
     return out, ids
 
 
+def _lake_meta(cfg) -> dict:
+    """会话湖的状态：本机是上次收割时间；云端是 brain-lake 里有多少会话、最近一个会话什么时候结束。"""
+    home = path_of(cfg, "lake_home")
+    if not (home / "lake.sqlite").exists():
+        return {}
+    c = lake_db(home, readonly=True)
+    try:
+        if L.ACTIVE:
+            n, last = c.execute("SELECT COUNT(*), MAX(ended) FROM sessions").fetchone()
+            return {"source": "brain-lake claude/sessions", "sessions": n, "last_session_ended": last}
+        return {"last_harvest": meta_get(c, "last_harvest"), "last_import": meta_get(c, "last_import")}
+    finally:
+        c.close()
+
+
 def prepare(cfg: dict, date: str) -> dict:
     repo = brain_repo(cfg)
     run = RUNS / date
     run.mkdir(parents=True, exist_ok=True)
     pmap = load_project_map(repo)
     cards = sorted(p for p in (repo / "inbox").rglob("*.md") if p.name.lower() != "readme.md")
-    lake_meta = {}
-    if (path_of(cfg, "lake_home") / "lake.sqlite").exists():
-        c = lake_db(path_of(cfg, "lake_home"), readonly=True)
-        lake_meta = {"last_harvest": meta_get(c, "last_harvest"), "last_import": meta_get(c, "last_import")}
-        c.close()
+    lake_cards = L.committed_cards(L.ACTIVE) if L.ACTIVE else {}
+    lake_meta = _lake_meta(cfg)
     feishu_st = _feishu_status(cfg)
     sess_lines, sess_ids = _sessions_section(cfg, date)
     fei_lines, fei_counts = _feishu_section(cfg, date, pmap)
+    where = "本次云端运行的临时目录" if L.ACTIVE else "本机"
     lines = [f"# 编译输入 · {date}", "",
-             f"生成：{fmt(now_bj())}（北京时间）。这份文件只在本机；里面的原文只供你理解，不能抄进仓库。", "",
-             "## 1. 来源状态", "",
-             f"- 飞书湖：{json.dumps(feishu_st, ensure_ascii=False)}",
-             f"- Claude 会话湖：{json.dumps(lake_meta, ensure_ascii=False)}",
-             "- Granola：这里不预取。你有 Granola 工具（名字里带 search_meetings / get_meetings）就自己查当天的会；没有就记进「缺源」。", "",
-             "## 2. 待并入的投递（inbox）", ""]
-    lines += [f"- {p.relative_to(repo).as_posix()}" for p in cards] or ["- 无"]
+             f"生成：{fmt(now_bj())}（北京时间）。这份文件只在{where}；里面的原文只供你理解，不能抄进仓库。", "",
+             "## 1. 来源状态", ""]
+    if L.ACTIVE:
+        al = aliases_file(repo)
+        lines.append(f"- brain-lake：{L.ACTIVE.as_posix()}（客户代号对照：{al.as_posix() if al else '缺 config/aliases.yml，真名检查没有生效'}）")
+    lines += [f"- 飞书湖：{json.dumps(feishu_st, ensure_ascii=False)}",
+              f"- Claude 会话湖：{json.dumps(lake_meta, ensure_ascii=False)}",
+              "- Granola：这里不预取。你有 Granola 工具（名字里带 search_meetings / get_meetings）就自己查当天的会；没有就记进「缺源」。", "",
+              "## 2. 待并入的投递（inbox 和 brain-lake 里的会话卡）", ""]
+    lines += [f"- {p.relative_to(repo).as_posix()}" for p in cards]
+    lines += [f"- {(L.ACTIVE / rel).as_posix()}" for rel in sorted(lake_cards)]
+    if not cards and not lake_cards:
+        lines.append("- 无")
     lines += ["", "## 3. Claude 会话（当天有动静的）", ""] + (sess_lines or ["- 无"])
     lines += ["", "## 4. 飞书（当天增量）", ""] + fei_lines
     lines += ["", "## 5. 仓库现状", ""]
@@ -265,10 +316,11 @@ def prepare(cfg: dict, date: str) -> dict:
     digest = run / "digest.md"
     digest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     manifest = {"date": date, "generated_at": fmt(now_bj()), "digest": str(digest),
-                "cards": [p.relative_to(repo).as_posix() for p in cards], "sessions": sess_ids,
+                "cards": [p.relative_to(repo).as_posix() for p in cards], "lake_cards": lake_cards,
+                "brain_lake": str(L.ACTIVE) if L.ACTIVE else None, "sessions": sess_ids,
                 "feishu": fei_counts, "feishu_status": feishu_st, "lake": lake_meta}
     (run / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards),
+    return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards) + len(lake_cards),
             "sessions": len(sess_ids), "feishu": fei_counts}
 
 
@@ -279,20 +331,45 @@ def _manifest(date: str) -> dict:
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 
-def compile_prompt(cfg: dict, date: str) -> str:
+MODE_BLOCK = re.compile(r"<!-- if:(local|cloud) -->\n?([\s\S]*?)<!-- /if -->\n?")
+
+
+def _q(p) -> str:
+    """命令行里的路径：有空格就加引号。"""
+    s = str(p).replace("\\", "/")
+    return f'"{s}"' if " " in s else s
+
+
+def cloud_args(cfg: dict) -> str:
+    return f"--lake {_q(L.ACTIVE)} --brain {_q(brain_repo(cfg))}"
+
+
+def compile_prompt(cfg: dict, date: str, auto: bool = False) -> str:
+    """填好变量的编译提示词。brain-lake 模式（云端）和本机模式各取 compile-prompt.md 里对应的段落。"""
     tpl = (SKILL_DIR / "references" / "compile-prompt.md").read_text(encoding="utf-8")
     tpl = tpl.split("<!-- prompt -->", 1)[-1]
+    mode = "cloud" if L.ACTIVE else "local"
+    tpl = MODE_BLOCK.sub(lambda m: m.group(2) if m.group(1) == mode else "", tpl)
     repo = brain_repo(cfg)
     scripts = Path(__file__).resolve().parent
-    py = sys.executable.replace("\\", "/")
+    py = _q(sys.executable)
+    brain_cmd = f"{py} {_q(scripts / 'brain.py')}"
     # 截至时点写编译输入的实际截止：当天就是现在，补编往日就是那天结束
     as_of = iso_min(now_bj()) if date == today() else f"{date}T23:59+08:00"
+    al = aliases_file(repo)
     vals = {"MARK": COMPILE_MARK, "OWNER": cfg.get("owner") or "仓库主人", "DATE": date, "AS_OF": as_of, "REPO": str(repo).replace("\\", "/"),
             "DIGEST": str(RUNS / date / "digest.md").replace("\\", "/"),
-            "KB": f"{py} {str(path_of(cfg, 'kb_script')).replace(chr(92), '/')}",
-            "SESSIONS": f"{py} {(scripts / 'sessions.py').as_posix()}",
-            "BRAIN": f"{py} {(scripts / 'brain.py').as_posix()}",
+            "KB": f"{py} {_q(path_of(cfg, 'kb_script'))}",
+            "SESSIONS": f"{py} {_q(scripts / 'sessions.py')}",
+            "BRAIN": brain_cmd, "VALIDATE": f"{brain_cmd} validate",
+            "ALIASES": al.as_posix() if al else ".brain/local/aliases.yml",
             "JOURNAL": f"journal/{date[:4]}/{date[5:7]}/{date}.md"}
+    if L.ACTIVE:
+        args = cloud_args(cfg)
+        vals.update(KB=f"{brain_cmd} kb --lake {_q(L.ACTIVE)}", SESSIONS=f"{py} {_q(scripts / 'sessions.py')} --lake {_q(L.ACTIVE)}",
+                    VALIDATE=f"{brain_cmd} validate {args}",
+                    FINISH=f"{brain_cmd} cloud-finish {args} --date {date}" + (" --auto" if auto else ""),
+                    LAKE=L.ACTIVE.as_posix())
     for k, v in vals.items():
         tpl = tpl.replace("{{" + k + "}}", v)
     return tpl.strip() + "\n"
@@ -604,8 +681,13 @@ def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None)
         new_refs = [ev for ev in registered if ev not in old]
     kb = _kb(cfg)
     lake = lake_db(path_of(cfg, "lake_home"), readonly=True) if (path_of(cfg, "lake_home") / "lake.sqlite").exists() else None
+    if L.ACTIVE and not aliases_file(repo):
+        warnings.append("brain-lake 里没有 config/aliases.yml：客户真名检查没有生效")
     try:
         for ev in new_refs:
+            if L.ACTIVE and ev.startswith("ev:local/"):
+                warnings.append(f"{ev}：本机文件引用在云端核验不了，只查了格式")
+                continue
             why = _resolve_ev(cfg, ev, kb, lake)
             if why:
                 errors.append(f"evidence/refs.jsonl:{registered[ev]} {why}")
@@ -631,23 +713,28 @@ def commit(cfg: dict, date: str, push: bool = True, runner: str = "") -> dict:
         if p.exists():
             p.unlink()
             removed.append(p)
-    C.mark_compiled(cfg, removed)
+    if not L.ACTIVE:   # 云端的会话湖是临时重建的，卡的去留由 brain-lake 里的文件决定
+        C.mark_compiled(cfg, removed)
     git(repo, "add", "-A")
-    staged = git(repo, "diff", "--cached", "--name-only").stdout.split()
+    staged = git(repo, "-c", "core.quotePath=false", "diff", "--cached", "--name-only").stdout.splitlines()
+    n_lake = len(man.get("lake_cards") or {}) if runner != "none" else 0
     if not staged:
         mark_compiled_date(date, {"commit": None, "runner": runner, "note": "没有改动"})
-        return {"status": "ok", "committed": False, "reason": "没有改动"}
+        return {"status": "ok", "committed": False, "reason": "没有改动", "cards_merged": len(removed) + n_lake}
     msg = f"compile: {date} 日回顾\n\n" + f"改动 {len(staged)} 个文件：" + "、".join(staged[:12]) + \
-          ("…" if len(staged) > 12 else "") + f"\n并入会话卡 {len(removed)} 张。runner={runner or '?'}\n\nCompiled-By: second-brain\n"
-    git(repo, "commit", "-q", "-F", "-", input_text=msg)
+          ("…" if len(staged) > 12 else "") + f"\n并入会话卡 {len(removed) + n_lake} 张。runner={runner or '?'}\n\nCompiled-By: second-brain\n"
+    ident = [] if git(repo, "config", "user.email", check=False).stdout.strip() else \
+        ["-c", f"user.name={L.IDENTITY[0]}", "-c", f"user.email={L.IDENTITY[1]}"]
+    git(repo, *ident, "commit", "-q", "-F", "-", input_text=msg)
     sha = git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
-    out = {"status": "ok", "committed": True, "commit": sha, "files": len(staged), "cards_merged": len(removed)}
+    out = {"status": "ok", "committed": True, "commit": sha, "files": len(staged), "cards_merged": len(removed) + n_lake}
     if push and cfg.get("push", True):
-        branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        # 云端（brain-lake 模式）固定推 main，不管检出的是哪个分支；本机推当前分支。配置 brain_branch 可改
+        branch = cfg.get("brain_branch") or ("main" if L.ACTIVE else git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip())
         git(repo, "fetch", "-q", "origin", check=False)
         behind = git(repo, "rev-list", "--count", f"HEAD..origin/{branch}", check=False).stdout.strip()
         if behind and behind != "0":
-            r = git(repo, "rebase", f"origin/{branch}", check=False)
+            r = git(repo, *ident, "rebase", f"origin/{branch}", check=False)
             if r.returncode != 0:
                 git(repo, "rebase", "--abort", check=False)
                 out.update(status="error", pushed=False, error="远端有新提交且自动 rebase 冲突，提交留在本地")
@@ -677,8 +764,11 @@ def notify(title: str, msg: str) -> None:
 
 
 def load_status() -> dict:
+    """运行状态：brain-lake 模式读 state/second-brain.json，本机模式读 ~/.second-brain/status.json。"""
+    if L.ACTIVE:
+        return L.load_state()
     try:
-        return json.loads(STATUS.read_text(encoding="utf-8"))
+        return json.loads(LOCAL_STATUS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -686,8 +776,11 @@ def load_status() -> dict:
 def save_status(**kw) -> None:
     st = load_status()
     st.update(kw)
-    STATUS.parent.mkdir(parents=True, exist_ok=True)
-    STATUS.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    if L.ACTIVE:
+        L.save_state(st)
+        return
+    LOCAL_STATUS.parent.mkdir(parents=True, exist_ok=True)
+    LOCAL_STATUS.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def mark_compiled_date(date: str, info: dict) -> None:
@@ -704,9 +797,11 @@ def pick_dates(explicit: str | None) -> list[str]:
     now = now_bj()
     target = now.date() if (now.hour, now.minute) >= (21, 45) else (now - timedelta(days=1)).date()
     # 只有在当天 21:45 以后编过才算编完；白天手动编的那次，晚上还会再编一遍把后半天并进去
-    done = {d for d, info in (load_status().get("compiled") or {}).items() if (info.get("at") or "") >= f"{d} 21:45"}
+    st = load_status()
+    done = {d for d, info in (st.get("compiled") or {}).items() if (info.get("at") or "") >= f"{d} 21:45"}
     cands = [(target - timedelta(days=k)).isoformat() for k in (2, 1, 0)]
-    return [d for d in cands if d not in done and d >= (load_config().get("cards_since") or d)]
+    since = st.get("since") or load_config().get("cards_since")
+    return [d for d in cands if d not in done and d >= (since or d)]
 
 
 def daily(cfg: dict, date: str | None, runner: str = "", push: bool = True) -> dict:
@@ -774,27 +869,189 @@ def daily_one(cfg: dict, date: str, runner: str = "", push: bool = True, harvest
     return report
 
 
+# ---------------- 云端（brain-lake + Claude 云端定时任务） ----------------
+
+def cloud_prepare(cfg: dict, date: str | None = None) -> dict:
+    """选日期（没指定时：21:45 后编今天、之前编昨天，补最近 3 天漏编的）→ prepare → 写好编译提示词。一次只编一天。"""
+    dates = pick_dates(date)
+    if not dates:
+        return {"status": "nothing-to-do", "note": "最近几天都已编译过（state/second-brain.json），没有要做的"}
+    d = dates[0]
+    prep = prepare(cfg, d)
+    prompt = compile_prompt(cfg, d, auto=date is None)
+    pf = RUNS / d / "compile-prompt.md"
+    pf.write_text(prompt, encoding="utf-8")
+    return {"status": "ok", "date": d, "remaining": dates[1:], "prompt_file": str(pf), **{k: v for k, v in prep.items() if k != "status"}}
+
+
+def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True) -> dict:
+    """编译会话写完以后：validate → commit 推送知识仓库 → 删掉 brain-lake 里已并入（且之后没被改过）的会话卡，
+    把编译状态写进 state/second-brain.json，推回 brain-lake。校验没过不提交、不推，改好再跑一次。"""
+    man = _manifest(date)
+    if not man:
+        return {"status": "error", "error": f"没有 {date} 的编译输入，先运行 cloud-daily / cloud-prepare"}
+    report = {"date": date, "started": fmt(now_bj()), "steps": {}}
+    v = validate(cfg)
+    (RUNS / date / "validate.json").write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
+    report["steps"]["validate"] = {k: v[k] for k in ("ok", "checked", "new_refs")}
+    if not v["ok"]:
+        return {"status": "error", "step": "validate", "error": f"校验没过（{len(v['errors'])} 处），没有提交；改好后再运行 cloud-finish",
+                "errors": v["errors"][:30], "warnings": v["warnings"][:10]}
+    try:
+        c = commit(cfg, date, push=push, runner="cloud")
+    except Exception as e:
+        c = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+    report["steps"]["commit"] = c
+    brain_ok = c.get("status") == "ok" and (not push or not c.get("committed") or c.get("pushed"))
+    report.update(ok=brain_ok, finished=fmt(now_bj()))
+    if not brain_ok:
+        report["error"] = c.get("error") or "知识仓库没有推送成功"
+    save_status(last_cloud=report)
+    out = {"status": "ok" if brain_ok else "error", "date": date, "brain": c}
+    if push:
+        deletes = (man.get("lake_cards") or {}) if brain_ok else {}   # 知识仓库没推上去就不删卡，下次再并
+        msg = (f"compile: {date} 编译状态" + (f"，并入会话卡 {len(deletes)} 张" if deletes else "") +
+               ("" if brain_ok else "（失败）") + "\n\nCompiled-By: second-brain\n")
+        lp = L.overlay_push(L.ACTIVE, {L.STATE: L.state_path()}, deletes, message=msg, branch=cfg.get("lake_branch") or "main")
+        out["lake"] = lp
+        if lp.get("status") != "ok":
+            out.update(status="error", error=f"知识仓库已推送，但编译状态没推回 brain-lake：{lp.get('error')}"
+                       "（会话卡留在 brain-lake，下次编译会再并入一次）")
+    if not brain_ok:
+        out["error"] = report["error"]
+    if out["status"] == "ok" and not explicit:
+        rest = pick_dates(None)
+        if rest:
+            out["remaining"] = rest
+            out["next"] = f"{_q(sys.executable)} {_q(Path(__file__).resolve())} cloud-daily {cloud_args(cfg)}"
+    return out
+
+
+def cmd_kb(cfg: dict, a) -> dict:
+    """查重建出来的飞书湖（只读）。用法与 feishu-kb 的 kb.py search / get 一致的子集。"""
+    kb = _kb(cfg)
+    if kb is None:
+        raise SystemExit(f"飞书湖不可用：{path_of(cfg, 'feishu_kb_home') / 'kb.sqlite'}")
+    try:
+        if a.kbcmd == "search":
+            terms = [t for t in re.split(r"\s+", a.query.strip()) if t]
+            where, params = [], []
+            for t in terms:
+                where.append("(body LIKE ? OR title LIKE ? OR container_name LIKE ?)")
+                params += [f"%{t}%"] * 3
+            if a.source:
+                srcs = a.source.split(",")
+                where.append(f"source IN ({','.join('?' * len(srcs))})")
+                params += srcs
+            if a.since:
+                where.append("ts >= ?")
+                params.append(a.since)
+            if a.until:
+                where.append("ts <= ?")
+                params.append(a.until + " 23:59")
+            if a.chat:
+                where.append("(container_name LIKE ? OR container = ?)")
+                params += [f"%{a.chat}%", a.chat]
+            rows = kb.execute(f"SELECT id, source, container_name, author, ts, url, body FROM items "
+                              f"WHERE {' AND '.join(where) or '1=1'} ORDER BY ts DESC LIMIT ?", [*params, a.limit]).fetchall()
+            res = []
+            for r in rows:
+                body = r["body"] or ""
+                pos = min([body.find(t) for t in terms if body.find(t) >= 0] or [0])
+                res.append({"id": r["id"], "source": r["source"], "ts": r["ts"], "where": r["container_name"], "author": r["author"],
+                            "snippet": body[max(0, pos - 60): pos + 160].replace("\n", " "), "url": r["url"]})
+            return {"status": "ok", "count": len(res), "results": res}
+        r = kb.execute("SELECT * FROM items WHERE id=?", (a.id,)).fetchone()
+        if r is None and ":" not in a.id:
+            r = kb.execute("SELECT * FROM items WHERE id=?", (f"im:{a.id}",)).fetchone()
+        if r is None:
+            raise SystemExit(f"飞书湖里没有这一条：{a.id}")
+        item = dict(r)
+        if a.context and r["source"] == "im":
+            sel = "SELECT id, author, ts, body FROM items WHERE container=? AND (ts {0} ? OR (ts = ? AND id {0} ?)) ORDER BY ts {1}, id {1} LIMIT ?"
+            before = kb.execute(sel.format("<", "DESC"), (r["container"], r["ts"], r["ts"], r["id"], a.context)).fetchall()
+            after = kb.execute(sel.format(">", "ASC"), (r["container"], r["ts"], r["ts"], r["id"], a.context)).fetchall()
+            item["context_before"] = [dict(x) for x in reversed(before)]
+            item["context_after"] = [dict(x) for x in after]
+        if a.whole and r["source"] != "im":
+            parts = kb.execute("SELECT id, body FROM items WHERE source=? AND container=?", (r["source"], r["container"])).fetchall()
+            parts = sorted(parts, key=lambda x: int(x["id"].rsplit("#", 1)[-1]) if x["id"].rsplit("#", 1)[-1].isdigit() else 0)
+            item["body"] = "\n\n".join(p["body"] or "" for p in parts)
+        return {"status": "ok", "item": item}
+    finally:
+        kb.close()
+
+
+def _activate_from_args(a) -> Path | None:
+    """--lake（或环境变量 BRAIN_LAKE）给了就切到 brain-lake 模式。"""
+    lake = L.resolve(getattr(a, "lake", None))
+    if not lake:
+        return None
+    owner = getattr(a, "owner", None) or os.environ.get("SECOND_BRAIN_OWNER") or ""
+    L.activate(lake, getattr(a, "brain", None), owner=owner)
+    return lake
+
+
+def _cloud_cfg(a) -> dict:
+    cfg = load_config()
+    owner = getattr(a, "owner", None) or os.environ.get("SECOND_BRAIN_OWNER") or load_status().get("owner")
+    if owner:
+        cfg["owner"] = owner
+    return cfg
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="second-brain 每日编译")
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init")
     i.add_argument("--brain", required=True)
+    i.add_argument("--lake", help="本机 brain-lake 克隆：hook 把会话和会话卡推到这里")
     i.add_argument("--owner")
     i.add_argument("--cards-since")
     h = sub.add_parser("install-hook")
     h.add_argument("--remove", action="store_true")
-    for name in ("prepare", "compile", "commit", "daily"):
+
+    def lake_opts(p, required=False):
+        p.add_argument("--lake", required=required and not os.environ.get("BRAIN_LAKE"),
+                       help="brain-lake 仓库路径（或环境变量 BRAIN_LAKE）")
+        p.add_argument("--brain", help="知识仓库路径（默认取配置或环境变量 BRAIN_REPO）")
+        p.add_argument("--owner", help="仓库主人的名字（默认取环境变量 SECOND_BRAIN_OWNER 或 state 里的 owner）")
+
+    for name in ("prepare", "compile", "commit", "daily", "prompt"):
         p = sub.add_parser(name)
         p.add_argument("--date", default=None)
         if name in ("compile", "daily"):
             p.add_argument("--runner", choices=["auto", "claude", "none"], default=None)
         if name in ("commit", "daily"):
             p.add_argument("--no-push", action="store_true")
+        if name in ("prepare", "prompt", "commit"):
+            lake_opts(p)
     v = sub.add_parser("validate")
     v.add_argument("--all", action="store_true")
     v.add_argument("--paths", nargs="*")
-    sub.add_parser("prompt").add_argument("--date", default=None)
-    sub.add_parser("status")
+    lake_opts(v)
+    lake_opts(sub.add_parser("status"))
+    for name in ("cloud-daily", "cloud-prepare", "cloud-finish"):
+        p = sub.add_parser(name)
+        lake_opts(p, required=True)
+        p.add_argument("--date", default=None, required=name == "cloud-finish")
+        if name == "cloud-finish":
+            p.add_argument("--no-push", action="store_true")
+            p.add_argument("--auto", action="store_true", help="日期是自动选的：收尾后告诉你还有没有漏编的日期")
+    k = sub.add_parser("kb")
+    lake_opts(k)
+    ks = k.add_subparsers(dest="kbcmd", required=True)
+    s = ks.add_parser("search")
+    s.add_argument("query")
+    s.add_argument("--source")
+    s.add_argument("--since")
+    s.add_argument("--until")
+    s.add_argument("--chat")
+    s.add_argument("--limit", type=int, default=20)
+    g = ks.add_parser("get")
+    g.add_argument("id")
+    g.add_argument("--context", type=int, default=0)
+    g.add_argument("--whole", action="store_true")
     a = ap.parse_args(argv)
     if a.cmd == "init":
         emit(cmd_init(a))
@@ -802,8 +1059,39 @@ def main(argv=None) -> int:
     if a.cmd == "install-hook":
         emit(cmd_install_hook(a))
         return 0
-    cfg = load_config()
+    if a.cmd in ("cloud-daily", "cloud-prepare"):
+        # 编译前把两个检出快进到远端最新（同一次运行里编第二天时，brain-lake 里已并入的卡已经删了）
+        for repo_arg, key in ((getattr(a, "lake", None) or os.environ.get("BRAIN_LAKE"), "lake_branch"),
+                              (getattr(a, "brain", None), "brain_branch")):
+            rp = Path(repo_arg).expanduser() if repo_arg else None
+            if rp and (rp / ".git").exists():
+                br = load_config().get(key) or "main"
+                if L.fetch(rp, br):
+                    L.ff_checkout(rp, br)
+    if a.cmd not in ("compile", "daily"):
+        _activate_from_args(a)
+    if a.cmd.startswith("cloud-") and not L.ACTIVE:
+        raise SystemExit(f"{a.cmd} 需要 --lake <brain-lake 路径>")
+    cfg = _cloud_cfg(a)
     date = getattr(a, "date", None) or today()
+    if a.cmd == "cloud-daily":
+        res = cloud_prepare(cfg, a.date)
+        sys.stdout.reconfigure(encoding="utf-8")
+        if res["status"] != "ok":
+            print(f"第二大脑云端编译：{res['note']}。不需要做任何事，直接结束。")
+            return 0
+        print(Path(res["prompt_file"]).read_text(encoding="utf-8"))
+        return 0
+    if a.cmd == "cloud-prepare":
+        emit(cloud_prepare(cfg, a.date))
+        return 0
+    if a.cmd == "cloud-finish":
+        res = cloud_finish(cfg, a.date, push=not a.no_push, explicit=not a.auto)
+        emit(res)
+        return 0 if res.get("status") == "ok" else 1
+    if a.cmd == "kb":
+        emit(cmd_kb(cfg, a))
+        return 0
     if a.cmd == "prepare":
         emit(prepare(cfg, date))
     elif a.cmd == "compile":
@@ -826,7 +1114,7 @@ def main(argv=None) -> int:
         emit(res)
         return 0 if res.get("ok") else 1
     else:
-        emit(json.loads(STATUS.read_text(encoding="utf-8")) if STATUS.exists() else {"status": "never-run"})
+        emit(load_status() or {"status": "never-run"})
     return 0
 
 

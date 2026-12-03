@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""会话卡：Claude Code 会话结束时，往知识仓库的 inbox/agents/ 写一张会话卡（格式见仓库 .brain/schema.md）。
+"""会话卡：Claude Code 会话结束时写一张会话卡（格式见知识仓库 .brain/schema.md）。
+
+配置了 brain-lake 克隆（配置 brain_lake 或环境变量 BRAIN_LAKE）时，卡和过滤后的会话一起推到 brain-lake
+（claude/cards/、claude/sessions/），由云端每日编译并入；没配置时照旧写进知识仓库的 inbox/agents/。
 
 子命令：
-  hook                         SessionEnd hook 入口：从 stdin 读 hook JSON，后台起 card，立刻返回，不拖住会话退出
-  card --session <id> [--transcript <路径>] [--no-llm]
+  hook                         SessionEnd hook 入口：从 stdin 读 hook JSON，后台写卡并推送，立刻返回，不拖住会话退出
+  session-start                SessionStart hook 入口：后台补推漏掉的会话；前台对本机知识仓库 git pull --ff-only（最多 8 秒）
+  card --session <id> [--transcript <路径>] [--no-llm] [--push]
                                给一个会话写卡（只写还没写过卡的轮次）；会话还有未编译的卡就原地更新那张
-  sweep [--idle-hours N] [--since YYYY-MM-DD] [--dry-run]
+  sweep [--idle-hours N] [--since YYYY-MM-DD] [--dry-run] [--push]
                                兜底：闲置超过 N 小时、还没写卡的会话补写卡（桌面端会话不一定触发 SessionEnd）
+  push [--since YYYY-MM-DD]    把有变化的会话导出进队列并推到 brain-lake（session-start 的后台部分也是它）
 
-卡的 7 项（意图、决策、产出、外部动作、输入材料、未完成、纠错）先按规则从转录里抽事实；
-claude CLI 已登录且配置 card_llm 不是 off 时，再让 claude -p 补写"意图、决策、未完成、纠错"。
+卡的 7 项（意图、决策、产出、外部动作、输入材料、未完成、纠错）先按规则从转录里抽事实。
+hook 和 session-start 只按规则写；手动 card / sweep 在 claude CLI 已登录且 card_llm 是 auto 时，
+再让 claude -p 补写"意图、决策、未完成、纠错"（card_llm: always 连 hook 也补写，off 一律不补）。
 写进仓库前一律脱敏：删密钥、手机号、证件号，客户真名换代号（.brain/local/aliases.yml）。
 定时任务触发的会话、编译和写卡自己起的会话不写卡。
 """
@@ -21,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -28,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sbcommon import (SB_HOME, brain_repo, clean_child_env, clip, emit, find_claude_bin, find_urls, fmt, iso_min,  # noqa: E402
                       lake_db, load_aliases, load_config, load_project_map, log_line, now_bj, parse_ts, path_of,
                       project_for_cwd, rel_home, sanitize_for_brain, to_bj)
+import lake as L  # noqa: E402
 import sessions as S  # noqa: E402
 
 LOG = SB_HOME / "logs" / "cards.log"
@@ -181,10 +189,14 @@ def llm_sections(cfg: dict, sess: S.Session, turns: list) -> dict | None:
 
 # ---------------- 写卡 ----------------
 
+def _turn_start(text: str | None) -> int | None:
+    m = re.search(r"^turns:\s*(\d+)-(\d+)", text or "", re.M)
+    return int(m.group(1)) - 1 if m else None
+
+
 def _existing_turn_start(card: Path) -> int | None:
     try:
-        m = re.search(r"^turns:\s*(\d+)-(\d+)", card.read_text(encoding="utf-8"), re.M)
-        return int(m.group(1)) - 1 if m else None
+        return _turn_start(card.read_text(encoding="utf-8"))
     except OSError:
         return None
 
@@ -216,7 +228,7 @@ def render_card(cfg: dict, repo: Path, sess: S.Session, turns: list, start: int,
     meta = [f"# {title}", "",
             f"- 日期：{day}；工作目录：{sanitize_for_brain(_cwd_label(sess.cwd), aliases)}"
             + (f"；分支 {sess.branch}" if sess.branch and sess.branch not in ("HEAD", "main", "master") else ""),
-            f"- 原文：本机转录 `ev:claude/{sess.session_id}`（`sessions.py get {sess.session_id} --whole`）", ""]
+            f"- 原文：`ev:claude/{sess.session_id}`（`sessions.py get {sess.session_id} --whole`）", ""]
     body = []
     for k in CARD_KEYS:
         items = sec.get(k) or []
@@ -246,13 +258,19 @@ def write_card(cfg: dict, session_id: str, transcript: Path | None = None, use_l
         if sess.trigger in ("scheduled", "automation", "none"):
             return {"status": "skip", "reason": f"会话类型 {sess.trigger} 不写卡", "session": session_id}
         carded = int(row["carded_turns"] or 0)
-        pending = Path(row["card_path"]) if row["card_path"] else None
-        start = carded
-        if pending and pending.exists():
+        lake_on = L.lake_clone(cfg) is not None
+        cp = row["card_path"] or ""
+        start, pending, pending_rel = carded, None, None
+        if lake_on:
+            # 卡在 brain-lake：还没推的在 outbox，推了的看远端；远端没有了说明已被编译并入，从下一轮开新卡
+            if cp.startswith("lake:"):
+                s0 = _turn_start(L.card_text(cfg, cp[5:]))
+                if s0 is not None:
+                    start, pending_rel = s0, cp[5:]
+        elif cp and not cp.startswith("lake:") and Path(cp).exists():
+            pending = Path(cp)
             s0 = _existing_turn_start(pending)
             start = s0 if s0 is not None else carded
-        elif pending:
-            pending = None
         if force:
             start = 0
         turns = sess.turns[start:]
@@ -269,22 +287,33 @@ def write_card(cfg: dict, session_id: str, transcript: Path | None = None, use_l
                 by = "rules+llm"
         project = project_for_cwd(sess.cwd, load_project_map(repo))
         text = render_card(cfg, repo, sess, turns, start, project, sec, by)
-        inbox = repo / "inbox" / "agents"
-        inbox.mkdir(parents=True, exist_ok=True)
-        if pending:
-            target = pending
+        day = to_bj(turns[-1].end or turns[-1].start)[:10]
+        if lake_on:
+            rel = pending_rel
+            if not rel:
+                base = f"{L.CARDS_DIR}/{day}-{session_id[:8]}"
+                rel, n = base + ".md", 2
+                while L.card_text(cfg, rel) is not None:
+                    rel, n = f"{base}-{n}.md", n + 1
+            target = L.outbox_put(rel, text.encode("utf-8"))
+            stored = "lake:" + rel
         else:
-            day = to_bj(turns[-1].end or turns[-1].start)[:10]
-            target = inbox / f"{day}-{session_id[:8]}.md"
-            n = 2
-            while target.exists():
-                target = inbox / f"{day}-{session_id[:8]}-{n}.md"
-                n += 1
-        tmp = target.with_suffix(".md.tmp")
-        tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, target)
+            inbox = repo / "inbox" / "agents"
+            inbox.mkdir(parents=True, exist_ok=True)
+            if pending:
+                target = pending
+            else:
+                target = inbox / f"{day}-{session_id[:8]}.md"
+                n = 2
+                while target.exists():
+                    target = inbox / f"{day}-{session_id[:8]}-{n}.md"
+                    n += 1
+            tmp = target.with_suffix(".md.tmp")
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            os.replace(tmp, target)
+            stored = str(target)
         conn.execute("UPDATE sessions SET carded_turns=?, card_path=?, carded_at=? WHERE session_id=?",
-                     (start + len(turns), str(target), fmt(now_bj()), session_id))
+                     (start + len(turns), stored, fmt(now_bj()), session_id))
         conn.commit()
     finally:
         conn.close()
@@ -307,8 +336,9 @@ def mark_compiled(cfg: dict, card_paths: list[Path]) -> None:
 
 
 def sweep(cfg: dict, idle_hours: float | None = None, since: str | None = None, dry: bool = False,
-          use_llm: bool = True) -> dict:
-    S.harvest(cfg)
+          use_llm: bool = True, harvest: bool = True) -> dict:
+    if harvest:
+        S.harvest(cfg)
     idle = float(idle_hours if idle_hours is not None else cfg.get("card_idle_hours") or 2)
     since = since or cfg.get("cards_since") or now_bj().strftime("%Y-%m-%d")
     cutoff = fmt(now_bj() - timedelta(hours=idle))
@@ -327,36 +357,133 @@ def sweep(cfg: dict, idle_hours: float | None = None, since: str | None = None, 
     return out
 
 
-# ---------------- hook ----------------
+# ---------------- 推到 brain-lake ----------------
+
+PUSH_DAYS = 14   # session-start 只比对最近两周有动静的会话；全量回填用 sessions.py push-backfill
+
+
+def push_changed(cfg: dict, session_ids: list[str] | None = None, since: str | None = None, refresh: bool = True) -> dict:
+    """把有变化的会话（.md + .json）导出进 outbox，连同 outbox 里排队的会话卡一起推到 brain-lake。"""
+    if L.lake_clone(cfg) is None:
+        return {"status": "skip", "reason": "没有配置 brain-lake 克隆（配置 brain_lake 或环境变量 BRAIN_LAKE）"}
+    if refresh:   # 和远端比对之前先拉一次，免得把远端已有的文件再排进队列
+        L.refresh(cfg)
+    home = path_of(cfg, "lake_home")
+    out = {}
+    if (home / "lake.sqlite").exists():
+        conn = lake_db(home, readonly=True)
+        try:
+            out["export"] = L.enqueue_sessions(cfg, conn, session_ids=session_ids, since=since)
+        finally:
+            conn.close()
+    out["push"] = L.flush(cfg)
+    out["status"] = out["push"].get("status")
+    return out
+
+
+def hook_llm(cfg: dict) -> bool:
+    return str(cfg.get("card_llm") or "").lower() == "always"
+
+
+def worker_end(cfg: dict, sid: str, transcript: Path | None) -> dict:
+    """SessionEnd 的后台部分：写卡（规则版），再把这个会话和卡推到 brain-lake。"""
+    L.refresh(cfg)   # 先看远端：上一张卡如果已被编译删掉，这次从下一轮开新卡
+    try:
+        res = {"card": write_card(cfg, sid, transcript, use_llm=hook_llm(cfg))}
+    except (Exception, SystemExit) as e:   # 写卡失败也照样推会话
+        res = {"card": {"status": "error", "error": f"{type(e).__name__}: {e}"}}
+    res["lake"] = push_changed(cfg, session_ids=[sid], refresh=False)
+    return res
+
+
+def worker_start(cfg: dict) -> dict:
+    """SessionStart 的后台部分：收割 → 解析丢进来的导出包 → 闲置会话补卡 → 有变化的会话补推。"""
+    res = {"harvest": {k: v for k, v in S.harvest(cfg).items() if k != "errors"}}
+    res["import_export"] = S.import_dropped_exports(cfg)
+    L.refresh(cfg)
+    if cfg.get("brain_repo"):
+        sw = sweep(cfg, use_llm=hook_llm(cfg), harvest=False)
+        res["cards"] = {"written": len(sw["written"]), "skipped": len(sw["skipped"])}
+    since = fmt(now_bj() - timedelta(days=PUSH_DAYS))[:10]
+    res["lake"] = push_changed(cfg, since=since, refresh=False)
+    return res
+
+
+def pull_brain(cfg: dict, timeout: int = 8) -> dict:
+    """本机知识仓库 git pull --ff-only：云端编译推上去的日回顾、now.md 马上能读到。超时就放弃，不拖住会话。"""
+    repo = path_of(cfg, "brain_repo") if cfg.get("brain_repo") else None
+    if not repo or not (repo / ".git").exists():
+        return {"status": "skip", "reason": "没有配置知识仓库"}
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "pull", "--ff-only", "-q"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           env={**os.environ, **L.GIT_ENV}, stdin=subprocess.DEVNULL)
+        return {"status": "ok" if r.returncode == 0 else "error", "detail": (r.stderr or r.stdout).strip()[-300:]}
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout"}
+
+
+# ---------------- hook 入口 ----------------
+
+def _spawn(args: list[str]) -> None:
+    """起一个脱离当前会话的后台进程（hook 返回后它继续跑）。"""
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    out = open(LOG.parent / "card-worker.log", "a", encoding="utf-8")
+    kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=clean_child_env(), close_fds=True)
+    if os.name == "nt":
+        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        try:
+            subprocess.Popen(args, creationflags=flags | 0x01000000, **kw)  # 能脱离作业对象就脱离
+        except OSError:
+            subprocess.Popen(args, creationflags=flags, **kw)
+    else:
+        subprocess.Popen(args, start_new_session=True, **kw)
+
+
+def _read_hook_input() -> dict:
+    raw = sys.stdin.read() if sys.stdin and not sys.stdin.isatty() else ""
+    return json.loads(raw) if raw.strip() else {}
+
 
 def hook() -> int:
-    """SessionEnd hook：不阻塞，不报错（任何异常都只写日志），后台进程去写卡。"""
+    """SessionEnd hook：不阻塞，不报错（任何异常都只写日志），后台进程去写卡和推送。"""
     try:
         if os.environ.get("SECOND_BRAIN_CHILD"):
             return 0
-        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-        data = json.loads(raw) if raw.strip() else {}
+        data = _read_hook_input()
         sid = data.get("session_id") or ""
         if not sid:
             return 0
-        args = [sys.executable, str(Path(__file__).resolve()), "card", "--session", sid]
+        args = [sys.executable, str(Path(__file__).resolve()), "worker-end", "--session", sid]
         if data.get("transcript_path"):
             args += ["--transcript", data["transcript_path"]]
-        LOG.parent.mkdir(parents=True, exist_ok=True)
-        out = open(LOG.parent / "card-worker.log", "a", encoding="utf-8")
-        kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=clean_child_env(), close_fds=True)
-        if os.name == "nt":
-            flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-            try:
-                subprocess.Popen(args, creationflags=flags | 0x01000000, **kw)  # 能脱离作业对象就脱离
-            except OSError:
-                subprocess.Popen(args, creationflags=flags, **kw)
-        else:
-            subprocess.Popen(args, start_new_session=True, **kw)
+        _spawn(args)
         log_line(LOG, f"hook {data.get('hook_event_name', 'SessionEnd')} {sid[:8]} reason={data.get('reason', '')} -> worker")
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         try:
             log_line(LOG, f"ERROR hook {type(e).__name__}: {e}")
+        except Exception:
+            pass
+    return 0
+
+
+def session_start() -> int:
+    """SessionStart hook：后台补推，前台拉一下知识仓库。stdout 不输出任何东西（会进会话上下文），任何异常只写日志。"""
+    t0 = time.time()
+    try:
+        if os.environ.get("SECOND_BRAIN_CHILD"):
+            return 0
+        try:
+            data = _read_hook_input()
+        except ValueError:
+            data = {}
+        _spawn([sys.executable, str(Path(__file__).resolve()), "worker-start"])
+        pull = pull_brain(load_config())
+        log_line(LOG, f"session-start {(data.get('session_id') or '')[:8]} source={data.get('source', '')} "
+                      f"pull={pull.get('status')} {round(time.time() - t0, 1)}s -> worker")
+    except (Exception, SystemExit) as e:
+        try:
+            log_line(LOG, f"ERROR session-start {type(e).__name__}: {e}")
         except Exception:
             pass
     return 0
@@ -366,30 +493,59 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="会话卡")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("hook")
+    sub.add_parser("session-start")
     c = sub.add_parser("card")
     c.add_argument("--session", required=True)
     c.add_argument("--transcript")
     c.add_argument("--no-llm", action="store_true")
     c.add_argument("--force", action="store_true", help="从第一轮重写")
+    c.add_argument("--push", action="store_true", help="写完推到 brain-lake")
     s = sub.add_parser("sweep")
     s.add_argument("--idle-hours", type=float)
     s.add_argument("--since")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--no-llm", action="store_true")
+    s.add_argument("--push", action="store_true", help="补完推到 brain-lake")
+    p = sub.add_parser("push")
+    p.add_argument("--since", help="只比对这天以后结束的会话（默认最近 14 天）")
+    w = sub.add_parser("worker-end")
+    w.add_argument("--session", required=True)
+    w.add_argument("--transcript")
+    sub.add_parser("worker-start")
     a = ap.parse_args(argv)
     if a.cmd == "hook":
         return hook()
+    if a.cmd == "session-start":
+        return session_start()
     cfg = load_config()
+    if a.cmd in ("worker-end", "worker-start"):
+        try:
+            res = worker_end(cfg, a.session, Path(a.transcript) if a.transcript else None) if a.cmd == "worker-end" \
+                else worker_start(cfg)
+            log_line(LOG, f"{a.cmd} " + json.dumps(res, ensure_ascii=False, default=str)[:1500])
+        except (Exception, SystemExit) as e:
+            log_line(LOG, f"ERROR {a.cmd} {type(e).__name__}: {e}")
+            return 1
+        return 0
     if a.cmd == "card":
         try:
-            emit(write_card(cfg, a.session, Path(a.transcript) if a.transcript else None, use_llm=not a.no_llm, force=a.force))
+            res = write_card(cfg, a.session, Path(a.transcript) if a.transcript else None, use_llm=not a.no_llm, force=a.force)
+            if a.push:
+                res["lake"] = push_changed(cfg, session_ids=[a.session])
+            emit(res)
         except SystemExit:
             raise
         except Exception as e:
             log_line(LOG, f"ERROR card {a.session[:8]}: {type(e).__name__}: {e}")
             raise
         return 0
-    emit(sweep(cfg, a.idle_hours, a.since, a.dry_run, use_llm=not a.no_llm))
+    if a.cmd == "push":
+        emit(push_changed(cfg, since=a.since or fmt(now_bj() - timedelta(days=PUSH_DAYS))[:10]))
+        return 0
+    res = sweep(cfg, a.idle_hours, a.since, a.dry_run, use_llm=not a.no_llm)
+    if a.push and not a.dry_run:
+        res["lake"] = push_changed(cfg, since=res["since"])
+    emit(res)
     return 0
 
 

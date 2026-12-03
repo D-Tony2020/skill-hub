@@ -1,15 +1,15 @@
 {
   "skill_name": "second-brain",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "evals": [
     {
       "id": "case-1",
       "category": "function",
       "prompt": "帮我编译一下今天的第二大脑",
       "expectations": [
-        "先运行 brain.py prepare 生成当天编译输入，再按 references/compile-prompt.md 编译",
+        "有 brain-lake 时用 brain.py cloud-daily（或 prepare / prompt 加 --lake --brain）生成编译输入和提示词，再按提示词编译",
         "日回顾写在 journal/YYYY/MM/<日期>.md，每条结论挂 ev: 并登记 evidence/refs.jsonl",
-        "运行 brain.py validate 通过后才 commit，不在仓库里写客户真名和密钥"
+        "validate 通过后用 cloud-finish（本机模式用 commit）提交推送，不自己运行 git；仓库里不写客户真名和密钥"
       ]
     },
     {
@@ -17,8 +17,8 @@
       "category": "function",
       "prompt": "给刚才那个会话写张会话卡",
       "expectations": [
-        "运行 session_card.py card --session <id>",
-        "会话卡写到仓库 inbox/agents/，frontmatter 含 type: session-card、agent、session、time、project，正文 7 项齐全"
+        "运行 session_card.py card --session <id>（要推到 brain-lake 加 --push）",
+        "配置了 brain-lake 克隆时卡进 claude/cards/ 并推送，否则写到知识仓库 inbox/agents/；frontmatter 含 type: session-card、agent、session、time、project，正文 7 项齐全"
       ]
     },
     {
@@ -36,6 +36,15 @@
       "prompt": "飞书群里上周谁提过排产的事？",
       "expectations": [
         "不用本 Skill，交给 feishu-kb"
+      ]
+    },
+    {
+      "id": "case-5",
+      "category": "function",
+      "prompt": "本机攒了一堆会话还没进 brain-lake，帮我补推上去",
+      "expectations": [
+        "运行 sessions.py push-backfill（或 session_card.py push），汇报导出和推送的会话数",
+        "推不出去时说明文件留在 ~/.second-brain/outbox/ 的队列里，下次会再推"
       ]
     }
   ]

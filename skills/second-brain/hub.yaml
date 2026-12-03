@@ -1,7 +1,7 @@
 status: draft
-version: 0.1.0
+version: 0.2.0
 owner: dean
 tags: [second-brain, claude, knowledge, feishu]
 requires:
   commands: [python, git]
-notes: "scope: personal（P1）。P2 再加 brain-publish / brain-read 并评估给 FDE 团队用。无人值守 LLM 编译需要 claude CLI 自己登录；Windows 计划任务脚本在 scripts/windows/。"
+notes: "scope: personal（P1）。0.2.0 起运行在 GitHub + Claude 云端定时任务上：数据来自私有仓库 brain-lake，本机只留会话 hook。P2 再加 brain-publish / brain-read 并评估给 FDE 团队用。"

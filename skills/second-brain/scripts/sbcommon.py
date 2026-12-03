@@ -1,6 +1,6 @@
 """second-brain 公共部分：配置、时间、极简 YAML、脱敏、原始湖数据库。
 
-只用标准库（Python 3.10+），方便在 Claude 容器、计划任务和 hook 里直接跑。
+只用标准库（Python 3.10+），方便在 hook、本机和 Claude 云端定时任务里直接跑。
 """
 from __future__ import annotations
 
@@ -80,8 +80,12 @@ DEFAULTS = {
     "owner": "",                            # 写进 author 字段的名字，默认取系统用户名
     "cards_since": "",                      # 只给这天以后的会话补写会话卡（YYYY-MM-DD），init 时写入
     "card_idle_hours": 2,                   # 会话闲置多久算结束（兜底补卡用）
-    "card_llm": "auto",                     # auto | off：会话卡要不要让 claude -p 补"决策、纠错"
+    "card_llm": "auto",                     # off | auto | always：auto 只在手动 card / sweep 时让 claude -p 补写，
+                                            # hook 和 session-start 只按规则写；always 连 hook 也补写
     "card_model": "haiku",
+    "brain_lake": "",                       # 本机 brain-lake 克隆：会话和会话卡推到这里（也可用环境变量 BRAIN_LAKE）
+    "lake_branch": "main",
+    "brain_branch": "",                     # 知识仓库推到哪个分支：空 = 云端推 main、本机推当前分支
     "compile_runner": "auto",               # auto | claude | none
     "compile_model": "",                    # 空 = claude CLI 默认模型
     "compile_timeout_min": 40,
@@ -98,7 +102,8 @@ def load_config() -> dict:
         except ValueError as e:
             raise SystemExit(f"配置文件不是合法 JSON：{CONFIG_FILE}：{e}")
     for env, key in (("BRAIN_REPO", "brain_repo"), ("AGENT_SESSIONS_HOME", "lake_home"),
-                     ("FEISHU_KB_HOME", "feishu_kb_home"), ("CLAUDE_PROJECTS_DIR", "claude_projects")):
+                     ("FEISHU_KB_HOME", "feishu_kb_home"), ("CLAUDE_PROJECTS_DIR", "claude_projects"),
+                     ("BRAIN_LAKE", "brain_lake")):
         if os.environ.get(env):
             cfg[key] = os.environ[env]
     if not cfg.get("owner"):
@@ -316,11 +321,26 @@ def mask_secrets(text: str) -> str:
     return SECRET_ZH.sub(lambda m: m.group(1) + m.group(2) + MASK, text)
 
 
+def aliases_file(repo: Path | None) -> Path | None:
+    """对照表在哪：环境变量 BRAIN_ALIASES（云端由 --lake 设置）> <repo>/.brain/local/aliases.yml（本机）
+    > $BRAIN_LAKE/config/aliases.yml。都没有返回 None。"""
+    cands = [os.environ.get("BRAIN_ALIASES")]
+    if repo:
+        cands.append(str(Path(repo) / ".brain" / "local" / "aliases.yml"))
+    if os.environ.get("BRAIN_LAKE"):
+        cands.append(str(Path(os.path.expanduser(os.environ["BRAIN_LAKE"])) / "config" / "aliases.yml"))
+    for c in cands:
+        if c and Path(c).is_file():
+            return Path(c)
+    return None
+
+
 def load_aliases(repo: Path | None) -> list[tuple[str, str]]:
-    """真名 → 代号。来源：<repo>/.brain/local/aliases.yml（只在本机）。按长度倒序，先换长的。"""
-    if not repo:
+    """真名 → 代号（来源见 aliases_file）。按长度倒序，先换长的。"""
+    f = aliases_file(repo)
+    if not f:
         return []
-    d = yaml_file(repo / ".brain" / "local" / "aliases.yml") or {}
+    d = yaml_file(f) or {}
     pairs: list[tuple[str, str]] = []
     for code, real in (d.get("customers") or {}).items():
         for r in (real if isinstance(real, list) else [real]):
@@ -411,13 +431,17 @@ def project_for_chat(chat_id: str, pmap: dict) -> str:
 
 # ---------------- 原始湖数据库（条目格式与 feishu-kb 一致） ----------------
 
-LAKE_SCHEMA = """
+ITEM_FIELDS = ("id", "source", "container", "container_name", "title", "author", "ts", "url", "path", "body", "extra",
+               "updated_at", "kind", "origin_updated")
+ITEMS_TABLE = """
 CREATE TABLE IF NOT EXISTS items(
   id TEXT PRIMARY KEY, source TEXT NOT NULL, container TEXT, container_name TEXT,
   title TEXT, author TEXT, ts TEXT, url TEXT, path TEXT, body TEXT, extra TEXT, updated_at TEXT,
   kind TEXT, origin_updated TEXT);
 CREATE INDEX IF NOT EXISTS idx_items_src_ts ON items(source, ts);
 CREATE INDEX IF NOT EXISTS idx_items_container ON items(container, ts);
+"""
+ITEMS_FTS = """
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   title, body, container_name, author, content='items', content_rowid='rowid', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
@@ -431,6 +455,17 @@ CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
   VALUES ('delete', old.rowid, old.title, old.body, old.container_name, old.author);
   INSERT INTO items_fts(rowid, title, body, container_name, author)
   VALUES (new.rowid, new.title, new.body, new.container_name, new.author); END;
+"""
+# 飞书湖（feishu-kb 的 kb.sqlite）在 items 之外的表；云端从 brain-lake 重建时照建
+KB_EXTRA = """
+CREATE TABLE IF NOT EXISTS docs(
+  token TEXT PRIMARY KEY, url TEXT, title TEXT, type TEXT, owner TEXT, update_time INTEGER,
+  fetched_update_time INTEGER, path TEXT, status TEXT, error TEXT, found_by TEXT, checked_at TEXT, folders TEXT);
+CREATE TABLE IF NOT EXISTS chats(
+  chat_id TEXT PRIMARY KEY, name TEXT, mode TEXT, external INTEGER, extra TEXT);
+CREATE TABLE IF NOT EXISTS tags(container TEXT, tag TEXT, PRIMARY KEY(container, tag));
+"""
+SESSIONS_TABLES = """
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, project TEXT, trigger TEXT,
   started TEXT, ended TEXT, n_turns INTEGER, n_human INTEGER, file TEXT, url TEXT, path TEXT,
@@ -440,6 +475,7 @@ CREATE TABLE IF NOT EXISTS files(
 CREATE TABLE IF NOT EXISTS imports(key TEXT PRIMARY KEY, updated TEXT, imported_at TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 """
+LAKE_SCHEMA = ITEMS_TABLE + ITEMS_FTS + SESSIONS_TABLES
 
 
 def lake_db(home: Path, readonly: bool = False) -> sqlite3.Connection:

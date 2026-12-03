@@ -122,7 +122,7 @@ class Base(unittest.TestCase):
         sbcommon.SB_HOME.mkdir(parents=True, exist_ok=True)
         (sbcommon.SB_HOME / "config.json").write_text(json.dumps(
             {"brain_repo": str(TMP / "brain"), "card_llm": "off", "compile_runner": "none", "push": False,
-             "cards_since": "2026-12-01", "owner": "tester"}), encoding="utf-8")
+             "cards_since": "2026-12-01", "owner": "tester", "exports_dir": str(TMP / "exports")}), encoding="utf-8")
         cls.cfg = sbcommon.load_config()
 
 
@@ -259,6 +259,339 @@ class TestCardAndCompile(Base):
         r = subprocess.run([sys.executable, str(Path(C.__file__)), "hook"], input=json.dumps({"session_id": SID}),
                            capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(r.returncode, 0)
+
+
+# ---------------- 云端模式：brain-lake ----------------
+
+import time  # noqa: E402
+
+import lake as L  # noqa: E402
+
+SID2 = "99999999-8888-7777-6666-555555555555"
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def sh(*args, cwd=None):
+    return subprocess.run(["git", *args], check=True, capture_output=True, cwd=cwd, text=True, encoding="utf-8").stdout
+
+
+def make_remote(name: str, seed: dict | None = None) -> tuple[Path, Path]:
+    """一个裸仓库（当 GitHub）和它的克隆；seed 是要先提交推上去的 {相对路径: 内容}。"""
+    bare, clone = TMP / f"{name}.git", TMP / name
+    sh("init", "-q", "--bare", str(bare))
+    sh("-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main")
+    sh("clone", "-q", str(bare), str(clone))
+    sh("-C", str(clone), "symbolic-ref", "HEAD", "refs/heads/main")
+    sh("-C", str(clone), "config", "user.name", "t")
+    sh("-C", str(clone), "config", "user.email", "t@t")
+    if seed:
+        for rel, text in seed.items():
+            f = clone / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text, encoding="utf-8", newline="\n")
+        sh("-C", str(clone), "add", "-A")
+        sh("-C", str(clone), "commit", "-q", "-m", "seed")
+        sh("-C", str(clone), "push", "-q", "origin", "main")
+    return bare, clone
+
+
+def clone_of(bare: Path, name: str) -> Path:
+    """同一个远端的另一份克隆（当另一台机器 / GitHub Actions）。"""
+    other = TMP / name
+    sh("clone", "-q", str(bare), str(other))
+    sh("-C", str(other), "config", "user.name", "o")
+    sh("-C", str(other), "config", "user.email", "o@o")
+    return other
+
+
+def remote_files(bare: Path, prefix: str = "") -> dict:
+    out = sh("-C", str(bare), "ls-tree", "-r", "main", *(["--", prefix] if prefix else []))
+    return {line.split("\t", 1)[1]: line.split()[2] for line in out.splitlines() if "\t" in line}
+
+
+def remote_text(bare: Path, rel: str) -> str:
+    return sh("-C", str(bare), "show", f"main:{rel}")
+
+
+def isolated_cfg(name: str, **kw) -> dict:
+    """lake 测试用的配置：自己的转录目录和原始湖，不影响上面的用例。"""
+    cfg = sbcommon.load_config()
+    cfg.update({"claude_projects": str(TMP / f"projects-{name}"), "lake_home": str(TMP / f"lake-{name}"), "card_llm": "off",
+                "exports_dir": str(TMP / f"exports-{name}")}, **kw)
+    return cfg
+
+
+def jsonl(path: Path, rows: list[dict]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+
+
+def im(mid, ts, body, chat="oc_jy", kind="group", name="甲乙丙项目群"):
+    return {"id": f"im:{mid}", "source": "im", "container": chat, "container_name": name, "title": "", "author": "张三",
+            "ts": ts, "url": f"https://example.com/{mid}", "path": "", "body": body, "extra": "", "updated_at": ts,
+            "kind": kind, "origin_updated": ts}
+
+
+def card_md(sid: str, day: str, note: str) -> str:
+    return (f"---\nid: card-{sid[:8]}-001\ntype: session-card\nvisibility: private\nas_of: {day}T12:00+08:00\nagent: claude-code\n"
+            f"session: ev:claude/{sid}\ntime: {day} 10:00–11:00\nproject: unknown\nturns: 1-2\ngenerated_by: rules\n---\n\n# {note}\n")
+
+
+class LakeBase(Base):
+    def setUp(self):
+        shutil.rmtree(L.OUTBOX, ignore_errors=True)
+
+    def tearDown(self):
+        L.deactivate()
+
+
+class TestLakeRebuild(LakeBase):
+    def test_rebuild_from_lake(self):
+        lake = TMP / "lake-rebuild"
+        jsonl(lake / "feishu/items/im/2026-12.jsonl", [
+            im("om_1", "2026-12-03 09:00", "旧内容"), im("om_2", "2026-12-03 09:05", "第二条"),
+            im("om_1", "2026-12-03 09:00", "改过的内容")])     # 同 id 后出现的覆盖
+        jsonl(lake / "feishu/items/docs/2026-12.jsonl", [
+            {"id": "doc:tok1#0", "source": "docs", "container": "tok1", "container_name": "方案", "title": "方案", "ts": "2026-12-03 10:00",
+             "body": "正文", "kind": "docx", "origin_updated": "2026-12-03 10:00", "extra": {"k": 1}}])
+        (lake / "feishu/state.json").write_text('{"im": {"last_ok": "2026-12-03 20:00", "fail_count": 0}}', encoding="utf-8")
+        (lake / "config").mkdir(parents=True)
+        (lake / "config/aliases.yml").write_text("customers:\n  JY: 甲乙丙\n", encoding="utf-8")
+        S.harvest(self.cfg)
+        conn = sbcommon.lake_db(TMP / "lake", readonly=True)
+        n_items = conn.execute("SELECT COUNT(*) FROM items WHERE container=?", (SID,)).fetchone()[0]
+        exp = L.enqueue_sessions(self.cfg, conn, out_dir=lake)
+        conn.close()
+        self.assertGreaterEqual(exp["sessions"], 1)
+        self.assertTrue((lake / "claude/sessions/2026-12" / f"{SID}.md").exists())
+        info = L.activate(lake, TMP / "brain")
+        self.assertTrue(info["feishu"]["rebuilt"] and info["sessions"]["rebuilt"])
+        cfg = sbcommon.load_config()
+        kb = B._kb(cfg)
+        self.assertEqual(kb.execute("SELECT COUNT(*) FROM items").fetchone()[0], 3)
+        self.assertEqual(kb.execute("SELECT body FROM items WHERE id='im:om_1'").fetchone()[0], "改过的内容")
+        self.assertEqual(kb.execute("SELECT mode FROM chats WHERE chat_id='oc_jy'").fetchone()[0], "group")
+        self.assertEqual(json.loads(kb.execute("SELECT extra FROM items WHERE id='doc:tok1#0'").fetchone()[0]), {"k": 1})
+        kb.close()
+        self.assertTrue(B._feishu_status(cfg)["available"])
+        lk = sbcommon.lake_db(sbcommon.path_of(cfg, "lake_home"), readonly=True)
+        self.assertEqual(lk.execute("SELECT COUNT(*) FROM items WHERE container=?", (SID,)).fetchone()[0], n_items)
+        self.assertEqual(lk.execute("SELECT project FROM sessions WHERE session_id=?", (SID,)).fetchone()[0], "jy-doc")
+        lk.close()
+        self.assertEqual(sbcommon.aliases_file(None), lake / "config/aliases.yml")
+        self.assertFalse(L.activate(lake, TMP / "brain")["feishu"]["rebuilt"])   # 没变就复用
+
+
+class TestOverlayPush(LakeBase):
+    def test_push_retry_and_safe_delete(self):
+        bare, clone = make_remote("ov", {"claude/cards/a.md": "v1\n", "feishu/x.jsonl": "{}\n"})
+        other = clone_of(bare, "ov-other")
+        # 别人（GitHub Actions）先推了一个提交，这边的远端引用是旧的：第一次推送被拒，重新拉取后再推
+        (other / "feishu/x.jsonl").write_text('{"n": 2}\n', encoding="utf-8")
+        sh("-C", str(other), "commit", "-qam", "feishu")
+        sh("-C", str(other), "push", "-q", "origin", "main")
+        real, calls = L.fetch, []
+
+        def lazy_fetch(repo, branch="main", timeout=60):
+            calls.append(1)
+            return True if len(calls) == 1 else real(repo, branch, timeout)
+        L.fetch = lazy_fetch
+        try:
+            r = L.overlay_push(clone, {"claude/sessions/2026-12/s.md": b"hello\n"}, message="m")
+        finally:
+            L.fetch = real
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual(r["attempts"], 2)
+        files = remote_files(bare)
+        self.assertIn("claude/sessions/2026-12/s.md", files)
+        self.assertEqual(remote_text(bare, "feishu/x.jsonl"), '{"n": 2}\n')       # 别人的提交没被覆盖
+        self.assertEqual(sh("-C", str(clone), "rev-parse", "HEAD").strip(), sh("-C", str(bare), "rev-parse", "main").strip())
+        # 卡在读取之后被改过：不删；没改过：删
+        (other / "claude/cards/a.md").write_text("v2\n", encoding="utf-8")
+        sh("-C", str(other), "pull", "-q", "--ff-only")
+        sh("-C", str(other), "commit", "-qam", "card v2")
+        sh("-C", str(other), "push", "-q", "origin", "main")
+        r = L.overlay_push(clone, {"state/second-brain.json": b"{}\n"}, {"claude/cards/a.md": L.blob_sha(b"v1\n")})
+        self.assertEqual(r["kept"], ["claude/cards/a.md"])
+        self.assertIn("claude/cards/a.md", remote_files(bare))
+        r = L.overlay_push(clone, {}, {"claude/cards/a.md": L.blob_sha(b"v2\n")})
+        self.assertEqual(r["deleted"], ["claude/cards/a.md"])
+        self.assertNotIn("claude/cards/a.md", remote_files(bare))
+        self.assertFalse(L.overlay_push(clone, {"state/second-brain.json": b"{}\n"})["pushed"])   # 没变化不提交
+
+
+class TestHookToLake(LakeBase):
+    def test_card_push_update_and_after_compile(self):
+        bare, clone = make_remote("hk")          # 空仓库也能推
+        cfg = isolated_cfg("hk", brain_lake=str(clone))
+        tr = Path(cfg["claude_projects"]) / "C--proj" / f"{SID2}.jsonl"
+        make_transcript(tr)
+        tr.write_text(tr.read_text(encoding="utf-8").replace(SID, SID2), encoding="utf-8")
+        res = C.worker_end(cfg, SID2, tr)
+        self.assertEqual(res["card"]["status"], "ok", res)
+        rel = f"claude/cards/2026-12-03-{SID2[:8]}.md"
+        self.assertEqual(res["lake"]["status"], "ok", res)
+        files = remote_files(bare)
+        self.assertIn(rel, files)
+        self.assertIn(f"claude/sessions/2026-12/{SID2}.md", files)
+        self.assertIn(f"claude/sessions/2026-12/{SID2}.json", files)
+        self.assertEqual(L.outbox_files(), {})                     # 推成功就清掉队列
+        self.assertNotIn("甲乙丙", remote_text(bare, rel))
+        doc = json.loads(remote_text(bare, f"claude/sessions/2026-12/{SID2}.json"))
+        self.assertEqual(doc["session"]["card_path"], rel)
+        # 卡还没编译：同一个会话再结束一次，原地更新同一张卡
+        res = C.worker_end(cfg, SID2, tr)
+        self.assertTrue(res["card"]["card"].replace("\\", "/").endswith(rel))
+        self.assertEqual(res["card"]["turns"], "1-2")
+        # 云端编译并入后删掉了卡：下一次只写新的轮次
+        L.overlay_push(clone, {}, {rel: None})
+        res = C.worker_end(cfg, SID2, tr)
+        self.assertEqual(res["card"]["status"], "skip")            # 没有新的用户消息
+        make_transcript(tr, [user("再加一个导出功能", "2026-12-03T05:00:00Z"),
+                             asst([{"type": "text", "text": "加好了"}], "2026-12-03T05:01:00Z")])
+        tr.write_text(tr.read_text(encoding="utf-8").replace(SID, SID2), encoding="utf-8")
+        res = C.worker_end(cfg, SID2, tr)
+        self.assertEqual(res["card"]["turns"], "3-3")
+        self.assertIn("turns: 3-3", remote_text(bare, rel))
+
+    def test_offline_queues_then_pushes(self):
+        bare, clone = make_remote("q")
+        cfg = isolated_cfg("q", brain_lake=str(TMP / "not-cloned-yet"))
+        L.outbox_put("claude/cards/x.md", b"card\n")
+        self.assertEqual(L.flush(cfg)["status"], "queued")
+        self.assertEqual(len(L.outbox_files()), 1)
+        cfg["brain_lake"] = str(clone)
+        self.assertEqual(L.flush(cfg)["status"], "ok")
+        self.assertIn("claude/cards/x.md", remote_files(bare))
+        self.assertEqual(L.outbox_files(), {})
+
+    def test_push_backfill_out_dir(self):
+        S.harvest(self.cfg)
+        out = TMP / "backfill-out"
+        res = S.push_backfill(self.cfg, out_dir=out)
+        self.assertGreaterEqual(res["export"]["sessions"], 1)
+        self.assertTrue((out / "claude/sessions/2026-12" / f"{SID}.json").exists())
+        self.assertTrue(res.get("state_seeded"))
+        self.assertEqual(S.push_backfill(self.cfg, out_dir=out)["export"]["files"], 0)   # 第二次没有变化
+
+    def test_session_start_is_fast_and_silent(self):
+        home = TMP / "home-ss"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "config.json").write_text(json.dumps({"claude_projects": str(TMP / "empty-projects"),   # 不碰真实的 ~/.claude
+                                                      "lake_home": str(TMP / "lake-ss"),
+                                                      "exports_dir": str(TMP / "exports-ss")}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k not in ("BRAIN_REPO", "BRAIN_LAKE")}
+        env["SECOND_BRAIN_HOME"] = str(home)
+        t0 = time.time()
+        r = subprocess.run([sys.executable, str(SCRIPTS / "session_card.py"), "session-start"], input='{"session_id": "x", "source": "startup"}',
+                           capture_output=True, text=True, env=env, timeout=30)
+        self.assertLess(time.time() - t0, 15)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))           # SessionStart 的 stdout 会进会话上下文，必须为空
+        log = home / "logs" / "cards.log"
+        for _ in range(100):                                            # 等后台进程跑完，免得清理临时目录时它还开着文件
+            if log.exists() and "worker-start" in log.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.2)
+        self.assertIn("worker-start", log.read_text(encoding="utf-8"))
+        self.assertNotIn("ERROR", log.read_text(encoding="utf-8"))
+
+
+class TestCloudCompile(LakeBase):
+    def test_prepare_compile_finish(self):
+        S.harvest(self.cfg)
+        stage = TMP / "lake-stage"
+        conn = sbcommon.lake_db(TMP / "lake", readonly=True)
+        L.enqueue_sessions(self.cfg, conn, out_dir=stage)
+        conn.close()
+        seed = {p.relative_to(stage).as_posix(): p.read_text(encoding="utf-8") for p in stage.rglob("*") if p.is_file()}
+        seed.update({
+            "feishu/items/im/2026-12.jsonl": json.dumps(im("om_c1", "2026-12-03 09:00", "甲乙丙说下周验收"), ensure_ascii=False) + "\n",
+            "feishu/state.json": '{"im": {"last_ok": "2026-12-03 21:00", "fail_count": 0}}\n',
+            "config/aliases.yml": "customers:\n  JY: 甲乙丙\n",
+            "claude/cards/2026-12-03-aaaaaaaa.md": card_md(SID, "2026-12-03", "卡一"),
+            "claude/cards/2026-12-03-bbbbbbbb.md": card_md(SID, "2026-12-03", "卡二"),
+        })
+        lake_bare, lake = make_remote("lake-c", seed)
+        brain_bare = TMP / "brain-c.git"
+        sh("init", "-q", "--bare", str(brain_bare))
+        sh("-C", str(brain_bare), "symbolic-ref", "HEAD", "refs/heads/main")
+        brain = TMP / "brain-c"
+        make_brain(brain)
+        sh("-C", str(brain), "branch", "-M", "main")
+        sh("-C", str(brain), "remote", "add", "origin", str(brain_bare))
+        sh("-C", str(brain), "push", "-q", "-u", "origin", "main")
+        (brain / ".brain/local/aliases.yml").unlink()                # 云端没有 .brain/local：只能靠 brain-lake 的 config/aliases.yml
+        sh("-C", str(brain), "checkout", "-q", "-b", "claude/run-1")  # 云端检出在别的分支上，也要推到 main
+        other = clone_of(lake_bare, "lake-c-other")                     # 克隆之后本机又推了一张卡：编译前要快进拿到
+        L.overlay_push(other, {"claude/cards/2026-12-03-cccccccc.md": card_md(SID, "2026-12-03", "卡三").encode("utf-8")})
+        env = {k: v for k, v in os.environ.items() if k not in ("BRAIN_REPO", "BRAIN_LAKE", "AGENT_SESSIONS_HOME", "FEISHU_KB_HOME")}
+        env.update(SECOND_BRAIN_HOME=str(TMP / "home-cloud"), SECOND_BRAIN_OWNER="Tester", PYTHONIOENCODING="utf-8")
+
+        def run(*args, ok=True):
+            r = subprocess.run([sys.executable, str(SCRIPTS / "brain.py"), *args], capture_output=True, text=True,
+                               encoding="utf-8", env=env, timeout=120)
+            if ok:
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            return r
+        common = ["--lake", str(lake), "--brain", str(brain)]
+        prep = json.loads(run("cloud-prepare", *common, "--date", "2026-12-03").stdout)
+        self.assertEqual((prep["status"], prep["cards"], prep["sessions"], prep["feishu"]["im"]), ("ok", 3, 1, 1))
+        digest = Path(prep["digest"]).read_text(encoding="utf-8")
+        self.assertIn("claude/cards/2026-12-03-aaaaaaaa.md", digest)
+        self.assertIn("甲乙丙说下周验收", digest)
+        prompt = run("cloud-daily", *common, "--date", "2026-12-03").stdout
+        self.assertIn("cloud-finish", prompt)
+        self.assertIn("kb --lake", prompt)
+        self.assertIn("Tester", prompt)
+        self.assertNotIn("<!-- if:", prompt)
+        self.assertNotIn("不要运行 git：提交由", prompt)                 # 本机段落不出现在云端提示词里
+        got = json.loads(run("kb", "--lake", str(lake), "get", "om_c1", "--context", "2").stdout)
+        self.assertEqual(got["item"]["id"], "im:om_c1")
+        # 编译期间本机又更新了卡二：收尾时不能删
+        L.overlay_push(other, {"claude/cards/2026-12-03-bbbbbbbb.md": card_md(SID, "2026-12-03", "卡二·更新").encode("utf-8")})
+        # 模拟编译会话：写日回顾、登记引用（先故意写进客户真名）
+        jp = brain / "journal/2026/12/2026-12-03.md"
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        body = ("---\nid: journal-2026-12-03\ntype: journal\nvisibility: private\nas_of: 2026-12-03T22:00+08:00\n---\n\n# 2026-12-03\n\n"
+                "- 【事实】甲乙丙下周验收 ← ev:feishu/im/om_c1\n- 【事实】改了解析器 ← ev:claude/" + SID + "\n")
+        jp.write_text(body, encoding="utf-8")
+        refs = [{"ev": "ev:feishu/im/om_c1", "source": "feishu", "kind": "im", "container": "JY 项目群", "ts": "2026-12-03 09:00",
+                 "author": "", "url": "", "note": "验收时间", "visibility": "private"},
+                {"ev": f"ev:claude/{SID}", "source": "claude", "kind": "session", "container": "claude-code", "ts": "",
+                 "author": "Tester", "url": "", "note": "解析器", "visibility": "private"}]
+        (brain / "evidence/refs.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in refs), encoding="utf-8")
+        bad = run("cloud-finish", *common, "--date", "2026-12-03", ok=False)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("真名", bad.stdout)
+        self.assertEqual(remote_files(brain_bare, "journal"), {})       # 校验没过，什么都没推
+        jp.write_text(body.replace("甲乙丙", "JY"), encoding="utf-8")
+        fin = json.loads(run("cloud-finish", *common, "--date", "2026-12-03").stdout)
+        self.assertEqual(fin["status"], "ok", fin)
+        self.assertTrue(fin["brain"]["pushed"])
+        self.assertIn("journal/2026/12/2026-12-03.md", remote_files(brain_bare))
+        self.assertEqual(fin["lake"]["deleted"], ["claude/cards/2026-12-03-aaaaaaaa.md", "claude/cards/2026-12-03-cccccccc.md"])
+        self.assertEqual(fin["lake"]["kept"], ["claude/cards/2026-12-03-bbbbbbbb.md"])
+        cards = remote_files(lake_bare, "claude/cards")
+        self.assertEqual(list(cards), ["claude/cards/2026-12-03-bbbbbbbb.md"])
+        state = json.loads(remote_text(lake_bare, "state/second-brain.json"))
+        self.assertIn("2026-12-03", state["compiled"])
+        self.assertTrue(state["last_cloud"]["ok"])
+        st = json.loads(run("status", "--lake", str(lake)).stdout)
+        self.assertIn("2026-12-03", st["compiled"])
+        self.assertFalse((lake / "claude/cards/2026-12-03-aaaaaaaa.md").exists())   # 本地克隆也快进了
+
+    def test_pick_dates_reads_lake_state(self):
+        lake = TMP / "lake-dates"
+        (lake / "state").mkdir(parents=True, exist_ok=True)
+        L.activate(lake)
+        now = sbcommon.now_bj()
+        target = now.date() if (now.hour, now.minute) >= (21, 45) else (now - B.timedelta(days=1)).date()
+        days = [(target - B.timedelta(days=k)).isoformat() for k in (2, 1, 0)]
+        B.save_status(compiled={d: {"at": f"{d} 22:05"} for d in days[:2]})
+        self.assertEqual(B.pick_dates(None), [days[2]])
+        self.assertTrue((lake / "state/second-brain.json").exists())
+        B.save_status(compiled={d: {"at": f"{d} 22:05"} for d in days})
+        self.assertEqual(B.pick_dates(None), [])
 
 
 if __name__ == "__main__":

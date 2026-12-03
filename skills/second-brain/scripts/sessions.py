@@ -21,6 +21,11 @@
   get <id> [--whole]                 取一条；--whole 取整个会话
   list [--date YYYY-MM-DD]           某天有动静的会话
   status
+  push-backfill [--out 目录] [--no-push] [--harvest]
+                                     把整个原始湖按 brain-lake 的目录（claude/sessions/<YYYY-MM>/<sid>.md|.json）导出：
+                                     默认放进队列并推到 brain-lake 克隆（远端没有 state/second-brain.json 时顺带用本机的
+                                     编译记录初始化）；--out 只写到那个目录，不碰 git
+全局参数 --lake <brain-lake 路径>：search / get / list / status 改查从 brain-lake 重建的会话湖（云端用）。
 """
 from __future__ import annotations
 
@@ -35,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sbcommon import (NEVER_READ, clip, day_bounds, emit, find_urls, fmt, lake_db, load_config, load_project_map,  # noqa: E402
+from sbcommon import (NEVER_READ, SB_HOME, clip, day_bounds, emit, find_urls, fmt, lake_db, load_config, load_project_map,  # noqa: E402
                       log_line, mask_secrets, meta_get, meta_set, now_bj, parse_ts, path_of, project_for_cwd,
                       safe_name, to_bj)
 
@@ -836,8 +841,48 @@ def cmd_status(cfg, a) -> dict:
     return out
 
 
+def push_backfill(cfg: dict, out_dir: Path | None = None, push: bool = True) -> dict:
+    """一次性回填：原始湖里的全部会话按 brain-lake 目录导出。"""
+    import lake as L   # 延迟导入：lake.py 重建会话湖时也会导入本模块
+    if out_dir is None:
+        L.refresh(cfg)   # 先拉远端，和远端一样的文件不再排队
+    home = path_of(cfg, "lake_home")
+    conn = lake_db(home, readonly=True)
+    try:
+        res = {"status": "ok", "export": L.enqueue_sessions(cfg, conn, out_dir=out_dir)}
+    finally:
+        conn.close()
+    # 编译记录：云端第一次运行时据此判断哪些日期已经编过，不会把本机编过的日子再编一遍
+    local = {}
+    try:
+        local = json.loads((SB_HOME / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    seed = {"compiled": local.get("compiled") or {}, "since": cfg.get("cards_since") or "", "owner": cfg.get("owner") or ""}
+    seed_bytes = (json.dumps(seed, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode("utf-8")
+    clone = L.lake_clone(cfg)
+    if out_dir is not None:
+        f = Path(out_dir) / L.STATE
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(seed_bytes)
+            res["state_seeded"] = True
+        return res
+    if clone and (clone / ".git").exists():
+        if L.remote_blob(clone, L.STATE, cfg.get("lake_branch") or "main") is None and L.outbox_get(L.STATE) is None:
+            L.outbox_put(L.STATE, seed_bytes)
+            res["state_seeded"] = True
+    res["queued"] = len(L.outbox_files())
+    if push:
+        res["push"] = L.flush(cfg, rounds=2)
+        if res["push"].get("status") != "ok":
+            res["status"] = res["push"]["status"]
+    return res
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--lake", help="查 brain-lake 重建出来的会话湖（云端用；只对 search / get / list / status 有效）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     h = sub.add_parser("harvest")
     h.add_argument("--full", action="store_true", help="忽略文件指纹，全部重算")
@@ -859,8 +904,22 @@ def main(argv=None) -> int:
     li = sub.add_parser("list")
     li.add_argument("--date")
     sub.add_parser("status")
+    pb = sub.add_parser("push-backfill")
+    pb.add_argument("--out", help="只写到这个目录（例如 brain-lake 的工作区），不碰 git")
+    pb.add_argument("--no-push", action="store_true", help="只放进队列 ~/.second-brain/outbox/，不推")
+    pb.add_argument("--harvest", action="store_true", help="先增量收割一次")
     a = ap.parse_args(argv)
+    if a.lake:
+        if a.cmd not in ("search", "get", "list", "status"):
+            raise SystemExit("--lake 只用于 search / get / list / status")
+        import lake as L
+        L.activate(L.resolve(a.lake, use_env=False))
     cfg = load_config()
+    if a.cmd == "push-backfill":
+        if a.harvest:
+            harvest(cfg)
+        emit(push_backfill(cfg, Path(a.out).expanduser() if a.out else None, push=not a.no_push))
+        return 0
     if a.cmd == "harvest":
         res = harvest(cfg, full=a.full, files=[Path(x) for x in a.file] if a.file else None)
     elif a.cmd == "import-export":

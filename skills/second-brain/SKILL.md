@@ -60,7 +60,7 @@ license: Proprietary
 - **prepare**：生成 `~/.second-brain/runs/<日期>/digest.md`（只在本机），含来源状态、待并入的 inbox、当天 Claude 会话、飞书当天消息 / 文档 / 妙记 / 日程。
 - **compile**：`claude -p` 按 `references/compile-prompt.md` 写日回顾 `journal/YYYY/MM/<日期>.md`，只把影响后续行动的变化写进 `now.md` 和项目卡，每个 `ev:` 登记进 `evidence/refs.jsonl`。CLI 没登录时退回机械汇总（只列事实、不改 now.md），日回顾里写明原因。
 - **validate**：frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agent/session/time/project）、`ev:` 格式和登记、新登记的引用能在本机湖里解析、密钥与手机号证件号（含仓库 `.brain/redact.yml` 的 deny_patterns）、客户和人员真名、private 标记成对。不通过就不提交，失败原因写进 `runs/<日期>/validate.json` 并弹通知；报告不重复命中的敏感内容。
-- **commit**：删掉已并入的会话卡，`git add -A`，一天一个 commit，远端有新提交先 rebase，再推送。
+- **commit**：删掉已并入的会话卡（机械汇总不算并入，卡留在 inbox 等下次 LLM 编译），`git add -A`，一天一个 commit，远端有新提交先 rebase，再推送。
 - 日期：不带 `--date` 时，北京时间 21:45 前编昨天、之后编今天；最近 3 天里漏编的会补上，已编过的不重复。
 
 **在桌面端会话里手动编译**（有 Granola 连接器，效果最好）：`brain.py prepare --date D` → `brain.py prompt --date D` 拿到提示词，照做（读 digest、写日回顾和 now.md、登记引用）→ `brain.py validate` → `brain.py commit --date D`。

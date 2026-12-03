@@ -365,7 +365,7 @@ def _append_refs(repo: Path, refs: list[dict]) -> int:
         if text and not text.endswith("\n"):
             text += "\n"
         text += "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in new)
-        f.write_text(text, encoding="utf-8")
+        f.write_text(text, encoding="utf-8", newline="\n")
     return len(new)
 
 
@@ -417,11 +417,11 @@ def mechanical_journal(cfg: dict, date: str, reason: str) -> dict:
     if jp.exists():
         text = jp.read_text(encoding="utf-8")
         text = re.sub(r"\n## 自动汇总（[^\n]*未经 LLM 编译）[\s\S]*?(?=\n## (?!#)|\Z)", "\n", text).rstrip() + "\n\n"
-        jp.write_text(text + "\n".join(section) + "\n", encoding="utf-8")
+        jp.write_text(text + "\n".join(section) + "\n", encoding="utf-8", newline="\n")
     else:
         fm = ["---", f"id: journal-{date}", "type: journal", "visibility: private", f"as_of: {iso_min(now_bj())}", "---", "",
               f"# {date} 日回顾", ""]
-        jp.write_text("\n".join(fm + section) + "\n", encoding="utf-8")
+        jp.write_text("\n".join(fm + section) + "\n", encoding="utf-8", newline="\n")
     added = _append_refs(repo, refs)
     return {"journal": jp.relative_to(repo).as_posix(), "refs_added": added, "sessions": len(lines), "chats": len(fei)}
 
@@ -623,7 +623,8 @@ def commit(cfg: dict, date: str, push: bool = True, runner: str = "") -> dict:
     repo = brain_repo(cfg)
     man = _manifest(date)
     removed = []
-    for rel in man.get("cards", []):
+    # 机械汇总没有真正并入会话卡：卡留在 inbox（随这次提交进 git），等下一次 LLM 编译
+    for rel in man.get("cards", []) if runner != "none" else []:
         p = repo / rel
         if p.exists():
             p.unlink()

@@ -280,7 +280,7 @@ def write_card(cfg: dict, session_id: str, transcript: Path | None = None, use_l
                 target = inbox / f"{day}-{session_id[:8]}-{n}.md"
                 n += 1
         tmp = target.with_suffix(".md.tmp")
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline="\n")
         os.replace(tmp, target)
         conn.execute("UPDATE sessions SET carded_turns=?, card_path=?, carded_at=? WHERE session_id=?",
                      (start + len(turns), str(target), fmt(now_bj()), session_id))

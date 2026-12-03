@@ -213,8 +213,11 @@ class TestCardAndCompile(Base):
         self.assertTrue(v["ok"], v["errors"])
         c = B.commit(self.cfg, "2026-12-03", push=False, runner="none")
         self.assertTrue(c["committed"])
-        self.assertFalse(card.exists())                        # 并入后删卡
+        self.assertTrue(card.exists())                         # 机械汇总不算并入，卡留着
         self.assertIn("2026-12-03", B.load_status()["compiled"])
+        B.prepare(self.cfg, "2026-12-03")
+        B.commit(self.cfg, "2026-12-03", push=False, runner="claude")
+        self.assertFalse(card.exists())                        # 真正编译并入后删卡
 
     def test_validate_catches_problems(self):
         repo = TMP / "brain"

@@ -850,6 +850,20 @@ class TestPublish(unittest.TestCase):
         self.assertTrue((out / ".github" / "keep.yml").exists())   # 派生仓库自己的 workflow 不动
         res2 = P.publish(brain, out, "fde", aliases, "def", check=False)
         self.assertFalse(res2["changed"])
+        # 只改一个文件再发布：其他文件原样保留（published 时间戳不刷新），changed_files 只列改了的
+        idx_before = (out / "index.md").read_text(encoding="utf-8")
+        src = brain / "projects/x/card.md"
+        src.write_text(src.read_text(encoding="utf-8") + "\n- 【事实】新进展 ← ev:feishu/im/om_1\n", encoding="utf-8")
+        orig_stamp = P.now_bj
+        P.now_bj = lambda: orig_stamp() + B.timedelta(minutes=7)   # 换一个生成时间，确认没改的文件不跟着刷新
+        try:
+            res3 = P.publish(brain, out, "fde", aliases, "ghi", check=False)
+        finally:
+            P.now_bj = orig_stamp
+        self.assertTrue(res3["changed"])
+        self.assertEqual(res3["changed_files"], ["projects/x/card.md"])
+        self.assertEqual((out / "index.md").read_text(encoding="utf-8"), idx_before)
+        self.assertIn("新进展", (out / "projects/x/card.md").read_text(encoding="utf-8"))
 
     def test_publish_refuses_on_leak(self):
         root = TMP / "pub2"

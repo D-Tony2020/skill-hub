@@ -1,6 +1,6 @@
 ---
 name: second-brain
-description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务每晚读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，编译日回顾、更新 now.md 和项目卡，校验后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
+description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务白天每小时读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，增量编译日回顾、更新 now.md 和项目卡，22:20 定稿（复核 + 探针自测），校验（含日志、改动幅度、硬锚点）后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
 license: Proprietary
 ---
 
@@ -30,6 +30,7 @@ claude/cards/<日期>-<sid8>.md           还没编译的会话卡
 exports/claude-ai/                      claude.ai 导出包（zip 或解压目录）
 config/aliases.yml                      客户真名 → 代号
 state/second-brain.json                 编译状态：编过哪些日期、上次结果、owner、since
+state/probes/<日期>.json                定稿时的探针自测结果
 ```
 
 云端运行时，`--lake <brain-lake>` 让脚本从这里重建临时的飞书湖 `kb.sqlite`（表结构同 feishu-kb）和会话湖 `lake.sqlite`，缓存在 `~/.second-brain/lake-cache/`，内容没变就复用；运行状态读写 `state/second-brain.json`；代号对照读 `config/aliases.yml`。没有 `--lake`（也没设环境变量 `BRAIN_LAKE`）时，一切照本机路径。
@@ -40,12 +41,13 @@ state/second-brain.json                 编译状态：编过哪些日期、上�
 
 1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字> --intraday`
    - 先把两个检出快进到远端最新；选日期：先补前两天漏编的；当天在 21:45 以后必编（定稿），之前只在上次编译后有新原料时编（brain-lake 的 `feishu/items`、`claude/`、`exports/`、`config/`，或知识仓库 `inbox/` 有新提交，靠 `state/second-brain.json` 里记下的两个 HEAD 判断）。不加 `--intraday` 时仍是老规则：21:45 以后编今天，之前编昨天。没有要编的就只打印一句"不需要做任何事"。
-   - 生成编译输入 `~/.second-brain/runs/<日期>/digest.md`，打印填好变量的编译提示词（`references/compile-prompt.md` 的云端段落）。
-2. 会话照提示词写日回顾 `journal/YYYY/MM/<日期>.md`、只把影响后续行动的变化写进 `now.md` 和项目卡、登记 `evidence/refs.jsonl`；用 Granola 连接器查当天的会；不自己运行 git。
+   - 定模式：白天是**增量**（只处理上次编译之后的新原料，没有值得写的就一个文件都不改），21:45 以后、补编往日是**定稿**（再收拢日回顾、复核今天写的结论、做探针自测）。`--mode incremental|final` 可以强制。
+   - 生成编译输入 `~/.second-brain/runs/<日期>/digest.md`：同一天编过的，只展开上次编译之后新进湖的飞书消息和有更新的会话（按 `state/second-brain.json` 记下的 brain-lake HEAD 做 git diff），更早的只列条数。打印填好变量的编译提示词（`references/compile-prompt.md` 按 cloud/local、incremental/final 取段落）。
+2. 会话照提示词写日回顾 `journal/YYYY/MM/<日期>.md`、只把影响后续行动的变化写进 `now.md` 和项目卡、登记 `evidence/refs.jsonl`、在 `log/<YYYY-MM>.md` 追加本轮日志；用 Granola 连接器查当天的会；不自己运行 git。定稿时先 `brain.py probe-sample` 按规则从当天原料抽题，子 Agent 只读知识仓库作答，判对 / 漏 / 错 / 不必收，漏和错当场补，再 `brain.py probe-record --file <结果>` 记下。
 3. `brain.py validate --lake … --brain …` 直到通过，然后 `brain.py cloud-finish --lake … --brain … --date <日期>`：
    - 再校验一次，不通过不提交、不推（改好再跑）；
    - 删掉知识仓库 `inbox/` 里已并入的卡，一天一个 commit，远端有新提交先 rebase，推到 `main`（不管检出的是哪个分支；配置 `brain_branch` 可改）；
-   - 知识仓库推上去以后，删掉 brain-lake 里已并入、且之后没被本机改过的会话卡，写 `state/second-brain.json`，推回 brain-lake。
+   - 知识仓库推上去以后，删掉 brain-lake 里已并入、且之后没被本机改过的会话卡，写 `state/second-brain.json`（和探针结果 `state/probes/<日期>.json`），推回 brain-lake。定稿没记探针时输出里 `probe` 会提示。
    - 输出里有 `next` 时还有漏编的日期，照着再编一天。白天模式要给 `cloud-finish` 也加 `--intraday`。
 4. 查原文：`brain.py kb --lake … search "词" --since D` / `kb --lake … get <id> --context 5`（飞书），`sessions.py --lake … get <sid> --whole`（Claude 会话），也可以直接 Grep brain-lake。
 
@@ -87,9 +89,18 @@ claude.ai「设置 → 隐私 → 导出数据」下载的 zip：放进 brain-la
 
 frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agent/session/time/project）、`ev:` 格式和登记、新登记的引用能在飞书湖 / 会话湖里解析（云端核验不了的 `ev:local/`、`ev:granola/` 只报警告）、密钥与手机号证件号（含 `.brain/redact.yml` 的 deny_patterns）、客户和人员真名、private 标记成对。报告不重复命中的敏感内容。
 
+0.5.0 起的护栏（`scripts/guards.py`，只查这一轮新增或改动的行，`--all` 查全部，旧内容不拦提交）：
+
+- **日志**：改了正文（inbox、log、`.brain/`、入口契约以外的文件）就要在 `log/<YYYY-MM>.md` 追加一条 `## [YYYY-MM-DD HH:MM] 增量 | …`；删文件要有「删除：路径（理由）」。
+- **改动幅度闸**：一轮删改某个文件超过三成的行（至少 8 行），要在日志里写「大改：路径（理由）」。防止整篇重写把内容越写越短。
+- **标记白名单**：【事实】【陈述·谁】【判断】【建议·Agent】【未知】【未知·冲突】；【判断·Agent】【陈述】（没写谁）【推断】之类不通过。
+- **进展分级**：「已验证到哪一级」表格第一列只能是 已产出 / 测试环境验证 / 客户在用 / 已验收 / 客户反馈（不计级）。
+- **体积**：now.md 正文超过 5000 字不通过（3500 起警告）；日回顾超过 12000 字警告。
+- **硬锚点**：带【事实】【陈述】的行，日期、金额、百分比要能在它引用的原文里找到（飞书消息看同一天前后 5 条；原文里的"下周一""明天"按原文日期换算，中文数字、百分之、万统一后比对）；版本号和其他数字对不上给警告；引用里有离线核验不了的来源整行不查。
+
 ## 手动编译（桌面端会话）
 
-`brain.py prepare --date D --lake <brain-lake 克隆> --brain <知识仓库>` → `brain.py prompt --date D --lake … --brain …` 照做 → `brain.py cloud-finish --lake … --brain … --date D`。不加 `--lake` 就读本机的飞书湖和原始湖，收尾改用 `brain.py validate` + `brain.py commit --date D`。
+`brain.py cloud-daily --lake <brain-lake 克隆> --brain <知识仓库> --date D [--mode incremental|final]` 照打印的提示词做 → `brain.py cloud-finish --lake … --brain … --date D`。只想看提示词：`brain.py prepare --date D --lake … --brain …` → `brain.py prompt --date D --lake … --brain …`。不加 `--lake` 就读本机的飞书湖和原始湖，收尾改用 `brain.py validate` + `brain.py commit --date D`。
 
 ## 排错
 

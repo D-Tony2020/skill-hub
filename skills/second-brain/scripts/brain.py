@@ -318,7 +318,8 @@ def prepare(cfg: dict, date: str) -> dict:
     manifest = {"date": date, "generated_at": fmt(now_bj()), "digest": str(digest),
                 "cards": [p.relative_to(repo).as_posix() for p in cards], "lake_cards": lake_cards,
                 "brain_lake": str(L.ACTIVE) if L.ACTIVE else None, "sessions": sess_ids,
-                "feishu": fei_counts, "feishu_status": feishu_st, "lake": lake_meta}
+                "feishu": fei_counts, "feishu_status": feishu_st, "lake": lake_meta,
+                "lake_head": _git_head(L.ACTIVE) if L.ACTIVE else None}
     (run / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards) + len(lake_cards),
             "sessions": len(sess_ids), "feishu": fei_counts}
@@ -790,18 +791,65 @@ def mark_compiled_date(date: str, info: dict) -> None:
     save_status(compiled=dict(sorted(done.items())[-60:]))
 
 
-def pick_dates(explicit: str | None) -> list[str]:
-    """没指定日期时：21:45（北京时间）以后编今天，之前编昨天；再补上最近 3 天里漏掉的（电脑关机、睡眠错过 22:00）。"""
+INTRADAY_INPUTS = ("feishu/items", "claude", "exports", "config")   # brain-lake 里算"新原料"的路径
+FINAL_AT = (21, 45)   # 北京时间这之后的那次编译算当天定稿
+
+
+def _git_head(repo) -> str | None:
+    if not repo or not (Path(repo) / ".git").exists():
+        return None
+    r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def _changed_since(repo, sha: str | None, paths) -> bool:
+    """repo 里从 sha 到 HEAD 有没有动过 paths。判断不了（没有 sha、浅克隆缺这个提交）一律当作有变化。"""
+    if not repo or not sha or not (Path(repo) / ".git").exists():
+        return True
+    def has(s):
+        return subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{s}^{{commit}}"], capture_output=True).returncode == 0
+    if not has(sha):   # 云端克隆可能是浅的，先往深拉一点
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--deepen=500"], capture_output=True)
+        if not has(sha):
+            return True
+    r = subprocess.run(["git", "-C", str(repo), "log", "--format=%H", f"{sha}..HEAD", "--", *paths],
+                       capture_output=True, text=True)
+    return r.returncode != 0 or bool(r.stdout.strip())
+
+
+def _has_new_inputs(ref: dict, cfg: dict | None = None) -> bool:
+    """上次编译（ref 记着当时 brain-lake 和知识仓库的 HEAD）之后有没有新原料：
+    brain-lake 的飞书条目、Claude 会话、导出包、对照表，或知识仓库 inbox/ 的投递。"""
+    if not ref or not L.ACTIVE:
+        return True
+    if _changed_since(L.ACTIVE, ref.get("lake_head"), INTRADAY_INPUTS):
+        return True
+    return _changed_since(brain_repo(cfg or load_config()), ref.get("brain_head"), ("inbox",))
+
+
+def pick_dates(explicit: str | None, intraday: bool = False, cfg: dict | None = None) -> list[str]:
+    """没指定日期时：21:45（北京时间）以后编今天，之前编昨天；再补上最近 3 天里漏掉的（电脑关机、睡眠错过 22:00）。
+    intraday=True（云端白天每小时跑）：先补前两天漏编的；当天在 21:45 以后必编（定稿），之前只在有新原料时编。"""
     if explicit:
         return [explicit]
     now = now_bj()
-    target = now.date() if (now.hour, now.minute) >= (21, 45) else (now - timedelta(days=1)).date()
-    # 只有在当天 21:45 以后编过才算编完；白天手动编的那次，晚上还会再编一遍把后半天并进去
+    final = (now.hour, now.minute) >= FINAL_AT
+    target = now.date() if (final or intraday) else (now - timedelta(days=1)).date()
+    # 只有在当天 21:45 以后编过才算编完；白天编的那几次，晚上还会再编一遍把后半天并进去
     st = load_status()
-    done = {d for d, info in (st.get("compiled") or {}).items() if (info.get("at") or "") >= f"{d} 21:45"}
-    cands = [(target - timedelta(days=k)).isoformat() for k in (2, 1, 0)]
+    compiled = st.get("compiled") or {}
+    done = {d for d, info in compiled.items() if (info.get("at") or "") >= f"{d} {FINAL_AT[0]}:{FINAL_AT[1]:02d}"}
     since = st.get("since") or load_config().get("cards_since")
-    return [d for d in cands if d not in done and d >= (since or d)]
+    if not intraday:
+        cands = [(target - timedelta(days=k)).isoformat() for k in (2, 1, 0)]
+        return [d for d in cands if d not in done and d >= (since or d)]
+    out = [d for d in ((target - timedelta(days=k)).isoformat() for k in (2, 1)) if d not in done and d >= (since or d)]
+    t = target.isoformat()
+    if t not in done and t >= (since or t):
+        ref = compiled.get(t) or max(compiled.values(), key=lambda i: i.get("at") or "", default={})
+        if final or _has_new_inputs(ref, cfg):
+            out.append(t)
+    return out
 
 
 def daily(cfg: dict, date: str | None, runner: str = "", push: bool = True) -> dict:
@@ -871,11 +919,14 @@ def daily_one(cfg: dict, date: str, runner: str = "", push: bool = True, harvest
 
 # ---------------- 云端（brain-lake + Claude 云端定时任务） ----------------
 
-def cloud_prepare(cfg: dict, date: str | None = None) -> dict:
-    """选日期（没指定时：21:45 后编今天、之前编昨天，补最近 3 天漏编的）→ prepare → 写好编译提示词。一次只编一天。"""
-    dates = pick_dates(date)
+def cloud_prepare(cfg: dict, date: str | None = None, intraday: bool = False) -> dict:
+    """选日期（没指定时：21:45 后编今天、之前编昨天，补最近 3 天漏编的；intraday 时白天有新原料也编今天）
+    → prepare → 写好编译提示词。一次只编一天。"""
+    dates = pick_dates(date, intraday=intraday, cfg=cfg)
     if not dates:
-        return {"status": "nothing-to-do", "note": "最近几天都已编译过（state/second-brain.json），没有要做的"}
+        note = ("当天已在 21:45 以后定稿，或者上次编译之后没有新原料" if intraday
+                else "最近几天都已编译过（state/second-brain.json），没有要做的")
+        return {"status": "nothing-to-do", "note": note}
     d = dates[0]
     prep = prepare(cfg, d)
     prompt = compile_prompt(cfg, d, auto=date is None)
@@ -884,7 +935,7 @@ def cloud_prepare(cfg: dict, date: str | None = None) -> dict:
     return {"status": "ok", "date": d, "remaining": dates[1:], "prompt_file": str(pf), **{k: v for k, v in prep.items() if k != "status"}}
 
 
-def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True) -> dict:
+def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True, intraday: bool = False) -> dict:
     """编译会话写完以后：validate → commit 推送知识仓库 → 删掉 brain-lake 里已并入（且之后没被改过）的会话卡，
     把编译状态写进 state/second-brain.json，推回 brain-lake。校验没过不提交、不推，改好再跑一次。"""
     man = _manifest(date)
@@ -903,6 +954,12 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True)
         c = {"status": "error", "error": f"{type(e).__name__}: {e}"}
     report["steps"]["commit"] = c
     brain_ok = c.get("status") == "ok" and (not push or not c.get("committed") or c.get("pushed"))
+    if brain_ok:   # 记下这次编译看到的两个 HEAD，下次白天编译据此判断有没有新原料
+        st = load_status()
+        comp = st.get("compiled") or {}
+        if date in comp:
+            comp[date].update(lake_head=man.get("lake_head"), brain_head=_git_head(brain_repo(cfg)))
+            save_status(compiled=comp)
     report.update(ok=brain_ok, finished=fmt(now_bj()))
     if not brain_ok:
         report["error"] = c.get("error") or "知识仓库没有推送成功"
@@ -920,10 +977,11 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True)
     if not brain_ok:
         out["error"] = report["error"]
     if out["status"] == "ok" and not explicit:
-        rest = pick_dates(None)
+        rest = [d for d in pick_dates(None, intraday=intraday, cfg=cfg) if d != date]   # 刚编完的这天不再算
         if rest:
             out["remaining"] = rest
-            out["next"] = f"{_q(sys.executable)} {_q(Path(__file__).resolve())} cloud-daily {cloud_args(cfg)}"
+            out["next"] = (f"{_q(sys.executable)} {_q(Path(__file__).resolve())} cloud-daily {cloud_args(cfg)}"
+                           + (" --intraday" if intraday else ""))
     return out
 
 
@@ -1035,6 +1093,8 @@ def main(argv=None) -> int:
         p = sub.add_parser(name)
         lake_opts(p, required=True)
         p.add_argument("--date", default=None, required=name == "cloud-finish")
+        p.add_argument("--intraday", action="store_true",
+                       help="白天每小时跑：当天有新原料就增量编，21:45 以后定稿；没有新原料就什么都不做")
         if name == "cloud-finish":
             p.add_argument("--no-push", action="store_true")
             p.add_argument("--auto", action="store_true", help="日期是自动选的：收尾后告诉你还有没有漏编的日期")
@@ -1075,7 +1135,7 @@ def main(argv=None) -> int:
     cfg = _cloud_cfg(a)
     date = getattr(a, "date", None) or today()
     if a.cmd == "cloud-daily":
-        res = cloud_prepare(cfg, a.date)
+        res = cloud_prepare(cfg, a.date, intraday=a.intraday)
         sys.stdout.reconfigure(encoding="utf-8")
         if res["status"] != "ok":
             print(f"第二大脑云端编译：{res['note']}。不需要做任何事，直接结束。")
@@ -1083,10 +1143,10 @@ def main(argv=None) -> int:
         print(Path(res["prompt_file"]).read_text(encoding="utf-8"))
         return 0
     if a.cmd == "cloud-prepare":
-        emit(cloud_prepare(cfg, a.date))
+        emit(cloud_prepare(cfg, a.date, intraday=a.intraday))
         return 0
     if a.cmd == "cloud-finish":
-        res = cloud_finish(cfg, a.date, push=not a.no_push, explicit=not a.auto)
+        res = cloud_finish(cfg, a.date, push=not a.no_push, explicit=not a.auto, intraday=a.intraday)
         emit(res)
         return 0 if res.get("status") == "ok" else 1
     if a.cmd == "kb":

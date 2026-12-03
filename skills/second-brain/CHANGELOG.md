@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 - 2026-12-03
+
+- 云端白天每小时增量编译：cloud-daily / cloud-prepare / cloud-finish 新增 --intraday；当天 21:45 以后定稿，之前只在 brain-lake 或 inbox 有新原料时编（按 state/second-brain.json 记下的 HEAD 判断），没有就直接结束
+
 ## 0.2.0 - 2026-12-03
 
 - 云端模式（第二大脑整体上云第 2 步）：采集和编译从本机计划任务改为 GitHub + Claude 云端定时任务。

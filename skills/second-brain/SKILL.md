@@ -1,73 +1,109 @@
 ---
 name: second-brain
-description: 第二大脑的采集与每日编译：把本机 Claude Code / Cowork 会话和 claude.ai 导出包收进本机原始湖 agent-sessions，会话结束时往知识仓库 inbox 写会话卡，每晚读当天增量（飞书湖、Claude 会话、Granola）编译日回顾、更新 now.md 和项目卡，校验后提交推送。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日任务怎么没跑"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
+description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务每晚读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，编译日回顾、更新 now.md 和项目卡，校验后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
 license: Proprietary
 ---
 
 # second-brain：采集与每日编译
 
-第二大脑是一个私有知识仓库（下称"仓库"），里面只放编译后的工作记忆和 `ev:` 证据定位，原件留在本机原始湖和原系统。这个 Skill 负责本机这一侧：把 Claude 的会话收进原始湖、在会话结束时写会话卡、每晚把当天增量编译进仓库。仓库自己的读写规则在仓库根目录的 `AGENTS.md` 和 `.brain/schema.md`，写仓库前先读它们。
+第二大脑是一个私有知识仓库（下称"知识仓库"），只放编译后的工作记忆和 `ev:` 证据定位；原件放在另一个私有仓库 **brain-lake**。知识仓库自己的读写规则在它根目录的 `AGENTS.md` 和 `.brain/schema.md`，写之前先读。
 
 下文 `$S` 指本 Skill 的 `scripts/` 目录（相对 SKILL.md 所在目录）。
 
-## 适用前提
+## 运行在哪
 
-- Windows 上的 Claude 桌面版（Code 标签页）或 Claude Code；Python 3.10+、git。会话收割和会话卡在 macOS / Linux 上也能跑，计划任务脚本只有 Windows 版。
-- 仓库已经建好（有 `.brain/`、`AGENTS.md`），并已推到私有远端。
-- 飞书湖（`feishu-kb`）可选：没有时编译只读 Claude 会话。
-- 无人值守的 LLM 编译要求 `claude` CLI 自己登录过（`claude auth status` 显示 loggedIn）。桌面版会话的登录不共享给命令行；没登录时每日任务只做机械汇总，并弹通知提醒。
+| 在哪 | 做什么 | 入口 |
+| --- | --- | --- |
+| GitHub Actions（不在本 Skill） | 飞书增量同步进 brain-lake 的 `feishu/` | brain-lake 仓库里的工作流 |
+| 本机 Claude Code / 桌面版 | 会话结束写会话卡，把卡和过滤后的会话推到 brain-lake；会话开始补推漏掉的、拉取知识仓库 | SessionEnd / SessionStart hook |
+| Claude 云端定时任务（北京时间 22:00） | 克隆知识仓库、brain-lake、skill-hub，会话本身就是编译器 | `brain.py cloud-daily` → 照提示词编译 → `brain.py cloud-finish` |
+
+## brain-lake 目录约定
+
+```
+feishu/items/<source>/<YYYY-MM>.jsonl   飞书湖 items 表的全部字段，按 id upsert
+feishu/state.json                       飞书各来源的同步状态
+feishu/md/                              飞书文档的 Markdown（编译时可 Grep）
+claude/sessions/<YYYY-MM>/<sid>.md      过滤后的 Claude 会话（人读）
+claude/sessions/<YYYY-MM>/<sid>.json    同一会话的结构化数据，用来重建会话湖
+claude/cards/<日期>-<sid8>.md           还没编译的会话卡
+exports/claude-ai/                      claude.ai 导出包（zip 或解压目录）
+config/aliases.yml                      客户真名 → 代号
+state/second-brain.json                 编译状态：编过哪些日期、上次结果、owner、since
+```
+
+云端运行时，`--lake <brain-lake>` 让脚本从这里重建临时的飞书湖 `kb.sqlite`（表结构同 feishu-kb）和会话湖 `lake.sqlite`，缓存在 `~/.second-brain/lake-cache/`，内容没变就复用；运行状态读写 `state/second-brain.json`；代号对照读 `config/aliases.yml`。没有 `--lake`（也没设环境变量 `BRAIN_LAKE`）时，一切照本机路径。
+
+## 云端每日编译
+
+云端定时任务（北京时间 22:00）里依次运行：
+
+1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字>`
+   - 先把两个检出快进到远端最新；选日期：21:45 以后编今天，之前编昨天；最近 3 天漏编的也会补，一次编一天。都编过就只打印一句"不需要做任何事"。
+   - 生成编译输入 `~/.second-brain/runs/<日期>/digest.md`，打印填好变量的编译提示词（`references/compile-prompt.md` 的云端段落）。
+2. 会话照提示词写日回顾 `journal/YYYY/MM/<日期>.md`、只把影响后续行动的变化写进 `now.md` 和项目卡、登记 `evidence/refs.jsonl`；用 Granola 连接器查当天的会；不自己运行 git。
+3. `brain.py validate --lake … --brain …` 直到通过，然后 `brain.py cloud-finish --lake … --brain … --date <日期>`：
+   - 再校验一次，不通过不提交、不推（改好再跑）；
+   - 删掉知识仓库 `inbox/` 里已并入的卡，一天一个 commit，远端有新提交先 rebase，推到 `main`（不管检出的是哪个分支；配置 `brain_branch` 可改）；
+   - 知识仓库推上去以后，删掉 brain-lake 里已并入、且之后没被本机改过的会话卡，写 `state/second-brain.json`，推回 brain-lake。
+   - 输出里有 `next` 时还有漏编的日期，照着再编一天。
+4. 查原文：`brain.py kb --lake … search "词" --since D` / `kb --lake … get <id> --context 5`（飞书），`sessions.py --lake … get <sid> --whole`（Claude 会话），也可以直接 Grep brain-lake。
+
+前提：云端环境有 Python 3.10+ 和 git，能推送知识仓库和 brain-lake 的 `main`（Claude 云端默认只允许推 `claude/` 前缀分支时，要给这两个仓库打开不限分支推送）；挂上 Granola 连接器。`--owner` 也可以用环境变量 `SECOND_BRAIN_OWNER`，或写在 `state/second-brain.json` 的 `owner`。
+
+## 本机安装（Agent 代跑，用户只需确认）
+
+1. 克隆 brain-lake 到本机（例如 `~/brain-lake`），然后 `python $S/brain.py init --brain <知识仓库> --lake <brain-lake 克隆>`：写 `~/.second-brain/config.json`（`brain_lake` 也可以用环境变量 `BRAIN_LAKE`，但那样本机的 `prepare` / `validate` 也会切到 brain-lake 模式）。
+2. `python $S/sessions.py harvest`：第一次全量收割进本机原始湖 `~/agent-sessions/`。
+3. `python $S/sessions.py push-backfill`：一次性把原始湖里的全部会话按 brain-lake 目录推上去；远端还没有 `state/second-brain.json` 时，用本机 `~/.second-brain/status.json` 的编译记录、`cards_since`、`owner` 初始化（云端就不会把本机编过的日子重编）。只想写到目录、自己提交时用 `--out <目录>`。
+4. `python $S/brain.py install-hook`：在 `~/.claude/settings.json` 注册 SessionEnd（`session_card.py hook`）和 SessionStart（`session_card.py session-start`），会先备份 settings.json；`--remove` 卸载。两个入口都在 15 秒内返回，重活在后台进程里做。
+
+## 会话卡
+
+- 格式见知识仓库 `.brain/schema.md`「会话卡」：frontmatter（id、type: session-card、visibility、as_of、agent、session、time、project、turns）+ 7 项（意图、决策、产出、外部动作、输入材料、未完成、纠错）。
+- 位置：配置了 brain-lake 克隆时写进 `~/.second-brain/outbox/claude/cards/<日期>-<会话前 8 位>.md`，推到 brain-lake 后从队列删除；没配置时照旧写进知识仓库 `inbox/agents/`。
+- 触发：SessionEnd hook 后台写卡并推送；SessionStart 的后台部分给闲置超过 `card_idle_hours` 的会话补卡（桌面端会话不一定触发 SessionEnd）。手动：`python $S/session_card.py card --session <id> [--push]`。
+- 规则抽取：产出、外部动作、输入材料按规则从转录抽；决策、纠错只列【候选·待核】。hook 默认不调用 `claude -p`；配置 `card_llm: always` 才在 hook 里补写，`auto`（默认）只在手动 `card` / `sweep` 时、claude CLI 已登录才补写，`off` 一律不补。
+- 写入前脱敏：删密钥、手机号、证件号，真名换代号。定时任务和编译自己起的会话不写卡。同一会话的卡未被编译前原地更新（推了的卡以 brain-lake 远端为准）；编译删掉以后从下一轮开新卡。
+
+## 推到 brain-lake
+
+- 每个会话导出两份：`claude/sessions/<开始月份>/<sid>.md`（版式同本机原始湖的 Markdown）和 `.json`（sessions 行 + 各轮 items，云端据此重建会话湖）。和远端一样的不推。编译自己起的会话不导出。
+- 推送方式：在 `origin/main` 的树上叠加队列里的文件生成一个提交直接推送，不动克隆的工作区和暂存区；被拒（别人先推了）就重拉再叠，不会卡在冲突里。推完克隆能快进就快进。
+- 离线、没配置克隆、被另一个进程占着：文件留在 `~/.second-brain/outbox/`，下一次 hook 或 `session_card.py push` 再推。日志 `~/.second-brain/logs/lake-push.log`。
+
+## 原始湖 agent-sessions（本机）
+
+- 位置 `~/agent-sessions/`（配置 `lake_home`）。`lake.sqlite` 的 `items` 表字段与 feishu-kb 一致；`sessions` 表一个会话一行；`sessions/<YYYY-MM>/` 下是可 Grep 的 Markdown。
+- source：`claude-code`、`cowork`、`claude-chat`、`claude-project`。一轮一条，id `claude:<session_id>#<轮次>`。
+- 只保留：用户消息、每轮最终回复、写操作、链接、收尾小结。只读工具的输出不收；疑似密钥入库前遮掉；永不读取 `.credentials.json`、`session-env`、`shell-snapshots`；子代理转录不收。
+- 查询：`python $S/sessions.py search "关键词" --text [--since 日期]`；`get <id> [--whole]`；`list --date YYYY-MM-DD`；`status`。加全局参数 `--lake <brain-lake>` 改查 brain-lake 重建出来的会话湖。
+
+## Claude Chat / Projects 导出包
+
+claude.ai「设置 → 隐私 → 导出数据」下载的 zip：放进 brain-lake 的 `exports/claude-ai/`，云端编译时自动并入会话湖；或在本机 `python $S/sessions.py import-export <zip>` / 丢进 `~/.second-brain/claude-exports/`（SessionStart 后台解析），解析出的会话随后推到 brain-lake。同一会话 `updated_at` 没变就跳过。
+
+## 校验（validate）
+
+frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agent/session/time/project）、`ev:` 格式和登记、新登记的引用能在飞书湖 / 会话湖里解析（云端核验不了的 `ev:local/`、`ev:granola/` 只报警告）、密钥与手机号证件号（含 `.brain/redact.yml` 的 deny_patterns）、客户和人员真名、private 标记成对。报告不重复命中的敏感内容。
+
+## 手动编译（桌面端会话）
+
+`brain.py prepare --date D --lake <brain-lake 克隆> --brain <知识仓库>` → `brain.py prompt --date D --lake … --brain …` 照做 → `brain.py cloud-finish --lake … --brain … --date D`。不加 `--lake` 就读本机的飞书湖和原始湖，收尾改用 `brain.py validate` + `brain.py commit --date D`。
+
+## 排错
+
+- `python $S/brain.py status --lake <brain-lake>`：云端上次运行（`last_cloud`）每一步的结果、编过哪些日期。云端运行的完整输出在定时任务的运行记录里。
+- 本机：hook 日志 `~/.second-brain/logs/cards.log`（`worker-end` / `worker-start` 行）、推送日志 `lake-push.log`、队列 `~/.second-brain/outbox/`；收割日志 `~/agent-sessions/logs/harvest.log`。
+- 卡没出现在 brain-lake：看 `cards.log`；会话只有定时任务消息、或没有新的用户消息时不写卡是正常的；队列里有文件说明还没推出去，`python $S/session_card.py push` 手动推一次看报错。
+- 云端说"最近几天都已编译过"但其实没编：看 `state/second-brain.json` 的 `compiled`（只有北京时间 21:45 以后编的才算编完）；补编用 `--date`。
+
+## 旧流程（已废弃）
+
+本机无人值守编译 `brain.py compile --runner claude` / `brain.py daily` 仍然保留，给没有 brain-lake 的环境用；Windows 计划任务脚本已删除。
 
 ## 源码、更新与反馈
 
 - 源码仓库：<https://github.com/D-Tony2020/skill-hub>，目录 `skills/second-brain/`，分支 `main`。改动经 PR 合并，不改已安装的副本。
-- 更新：从仓库装的在仓库里 `git pull` 后 `node tools/hub/cli.mjs install second-brain --force`。计划任务和 hook 指向安装后的副本，更新后不用重新注册。
+- 更新：在仓库里 `git pull` 后 `node tools/hub/cli.mjs install second-brain --force`；hook 指向安装后的副本，更新后不用重新注册。云端定时任务每次克隆最新的 skill-hub。
 - 反馈：用 skill-feedback，或在仓库提 issue，标题以 `[second-brain]` 开头。
-
-## 首次安装（Agent 代跑，用户只需确认）
-
-1. `python $S/brain.py init --brain <仓库路径>`：写 `~/.second-brain/config.json`。`cards_since` 默认今天，之前的老会话不补卡。
-2. `python $S/sessions.py harvest`：第一次全量收割，之后只处理有变化的转录文件。
-3. `python $S/brain.py install-hook`：在 `~/.claude/settings.json` 的 `SessionEnd` 加会话卡 hook（会先备份 settings.json）。`--remove` 卸载。
-4. Windows：用 PowerShell 运行 `$S/windows/register.ps1` 注册计划任务 `SecondBrainDaily`（北京时间 22:00，登录后补跑）。
-5. 可选：让用户在浏览器里完成 `claude auth login`（后台运行命令，把链接发给用户），无人值守编译才会走 LLM。
-
-## 原始湖 agent-sessions
-
-- 位置 `~/agent-sessions/`（配置 `lake_home`）。`lake.sqlite` 的 `items` 表字段与 feishu-kb 一致：id、source、kind、container、container_name、title、author、ts、url、path、body、extra、origin_updated。`sessions` 表一个会话一行。`sessions/<YYYY-MM>/` 下是可 Grep 的 Markdown。
-- source：`claude-code`、`cowork`（工作目录在 scratch-workspaces 下的桌面会话）、`claude-chat`、`claude-project`。一轮一条，id `claude:<session_id>#<轮次>`。
-- 只保留：用户消息、每轮最终回复、写操作（改文件、commit、推送、发布、发消息、建任务……）、链接、收尾小结。只读工具（读文件、搜索、网页）的输出不收。疑似密钥入库前遮掉。永不读取 `.credentials.json`、`session-env`、`shell-snapshots`；子代理转录不收。
-- 查询：`python $S/sessions.py search "关键词" --text [--since 日期] [--source cowork]`；`get <id> [--whole]`；`list --date YYYY-MM-DD`；`status`。
-
-## Claude Chat / Projects 导出包
-
-用户在 claude.ai「设置 → 隐私 → 导出数据」下载 zip（手动，每月一次即可）。两种用法：
-- 直接解析：`python $S/sessions.py import-export <zip 或解压目录>`。
-- 丢进 `~/.second-brain/claude-exports/`，每日任务自动解析，处理完挪进 `done/`。
-
-同一会话 `updated_at` 没变就跳过；项目说明、项目指令和知识文件名单另存一条（kind `project`）。
-
-## 会话卡
-
-- 格式见仓库 `.brain/schema.md`「会话卡」：frontmatter（id、type: session-card、visibility、as_of、agent、session、time、project、turns）+ 7 项（意图、决策、产出、外部动作、输入材料、未完成、纠错）。写到 `<仓库>/inbox/agents/<日期>-<会话前 8 位>.md`。
-- 触发：SessionEnd hook（后台写，不拖住退出）；每日任务里的 `sweep` 给闲置超过 `card_idle_hours` 的会话补写（桌面端会话不一定触发 SessionEnd）。手动：`python $S/session_card.py card --session <id>`。
-- 产出、外部动作、输入材料按规则从转录抽；意图、决策、未完成、纠错在 claude CLI 已登录时让 `claude -p` 补写，否则留规则版（决策、纠错只列【候选·待核】）。
-- 写入前脱敏：删密钥、手机号、证件号，真名换代号（`<仓库>/.brain/local/aliases.yml`）。定时任务和编译自己起的会话不写卡。同一会话的卡未被编译前原地更新，编译并入后从下一轮开新卡。
-
-## 每日编译
-
-`python $S/brain.py daily`（计划任务调用）依次：收割 → 解析导出包 → 补会话卡 → prepare → compile → validate → commit。
-
-- **prepare**：生成 `~/.second-brain/runs/<日期>/digest.md`（只在本机），含来源状态、待并入的 inbox、当天 Claude 会话、飞书当天消息 / 文档 / 妙记 / 日程。
-- **compile**：`claude -p` 按 `references/compile-prompt.md` 写日回顾 `journal/YYYY/MM/<日期>.md`，只把影响后续行动的变化写进 `now.md` 和项目卡，每个 `ev:` 登记进 `evidence/refs.jsonl`。CLI 没登录时退回机械汇总（只列事实、不改 now.md），日回顾里写明原因。
-- **validate**：frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agent/session/time/project）、`ev:` 格式和登记、新登记的引用能在本机湖里解析、密钥与手机号证件号（含仓库 `.brain/redact.yml` 的 deny_patterns）、客户和人员真名、private 标记成对。不通过就不提交，失败原因写进 `runs/<日期>/validate.json` 并弹通知；报告不重复命中的敏感内容。
-- **commit**：删掉已并入的会话卡（机械汇总不算并入，卡留在 inbox 等下次 LLM 编译），`git add -A`，一天一个 commit，远端有新提交先 rebase，再推送。
-- 日期：不带 `--date` 时，北京时间 21:45 前编昨天、之后编今天；最近 3 天里漏编的会补上，已编过的不重复。
-
-**在桌面端会话里手动编译**（有 Granola 连接器，效果最好）：`brain.py prepare --date D` → `brain.py prompt --date D` 拿到提示词，照做（读 digest、写日回顾和 now.md、登记引用）→ `brain.py validate` → `brain.py commit --date D`。
-
-## 排错
-
-- `python $S/brain.py status`：上次每日任务每一步的结果、编过哪些日期。日志 `~/.second-brain/logs/`（daily、launcher、cards）和 `~/agent-sessions/logs/harvest.log`。
-- 机械汇总而不是 LLM 编译：`claude auth status` 没登录。
-- hook 没写卡：看 `~/.second-brain/logs/cards.log`；会话只有定时任务消息、或没有新的用户消息时不写卡是正常的。
-- 推送失败：远端有冲突时提交留在本地，下次运行会再推。

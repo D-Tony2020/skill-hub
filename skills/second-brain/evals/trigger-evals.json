@@ -24,6 +24,10 @@
     "should_trigger": true
   },
   {
+    "query": "把这台电脑上的 Claude 会话补推到 brain-lake",
+    "should_trigger": true
+  },
+  {
     "query": "群里谁说过要延期交付",
     "should_trigger": false
   },

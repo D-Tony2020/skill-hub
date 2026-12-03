@@ -12,19 +12,20 @@ date: 2026-12-03
 
 ## 一句话目标
 
-当用户想让自己的工作第二大脑每天自动更新时，它会把本机 Claude 会话收进原始湖、会话结束时写会话卡、每晚编译当天增量，并产出日回顾、更新后的 now.md 和项目卡、登记好的证据引用，校验后推送到私有仓库。（第二大脑设计方案 v0.3 · P1）
+当用户想让自己的工作第二大脑每天自动更新时，它会在会话结束时写会话卡、把卡和过滤后的会话推到私有仓库 brain-lake，由 Claude 云端定时任务每晚读 brain-lake 里的当天增量编译，并产出日回顾、更新后的 now.md 和项目卡、登记好的证据引用，校验后推送到私有知识仓库。（第二大脑设计方案 v0.3 · P1；2026-12-03 生产者决定整体上云）
 
 ## 给谁用
 
 - 角色：搭了第二大脑仓库的 FDE 成员；P1 只有作者本人。（生产者确认）
-- 使用频率：每天自动运行一次；手动补跑、查会话按需。（设计方案"怎么运行"）
+- 使用频率：云端定时任务每天北京时间 22:00 运行一次；会话 hook 每次会话结束 / 开始时运行；手动补跑、查会话按需。（生产者确认）
 
 ## 触发说法
 
 1. "编译一下今天的第二大脑" / "补跑 12-02 的日回顾"
 2. "给这个会话写张会话卡"
 3. "解析一下我刚导出的 Claude 数据包"
-4. "我在 Claude 里聊过 X 吗" / "第二大脑每日任务怎么没跑"
+4. "我在 Claude 里聊过 X 吗" / "第二大脑每日编译怎么没跑"
+5. "把我的会话补推到 brain-lake"
 
 ## 不做什么
 
@@ -35,17 +36,18 @@ date: 2026-12-03
 ## 成功标准
 
 1. 收割器能增量跑：第二次运行只处理变化的转录文件。
-2. 结束一个 Claude Code 会话后，仓库 `inbox/agents/` 出现会话卡，且不含真名和密钥。
-3. 每晚自动产出当天日回顾并推送；校验不通过时不提交并通知。（P1 验收：连续 5 个工作日）
+2. 结束一个 Claude Code 会话后，brain-lake 的 `claude/cards/` 出现会话卡、`claude/sessions/` 出现过滤后的会话，且不含真名和密钥；离线时排队，下次补推。
+3. 云端定时任务每晚产出当天日回顾并推送知识仓库，已并入的会话卡从 brain-lake 删除；校验不通过时不提交。（P1 验收：连续 5 个工作日）
 
 ## 输入与输出
 
-- 输入：`~/.claude/projects/**/*.jsonl`、claude.ai 导出 zip、飞书湖 `~/feishu-kb`、Granola（桌面端会话里）。
-- 输出：本机原始湖 `~/agent-sessions`；知识仓库的 `inbox/agents/`、`journal/`、`now.md`、`projects/`、`evidence/refs.jsonl`。
+- 输入：本机 `~/.claude/projects/**/*.jsonl`、claude.ai 导出 zip；brain-lake 里的飞书增量（GitHub Actions 同步）、会话和会话卡；Granola（云端定时任务挂的连接器）。
+- 输出：本机原始湖 `~/agent-sessions`；brain-lake 的 `claude/`、`state/second-brain.json`；知识仓库的 `journal/`、`now.md`、`projects/`、`evidence/refs.jsonl`。
 
 ## 环境前提
 
-- Windows + Claude 桌面版、Python 3.10+、git；无人值守 LLM 编译需要 claude CLI 登录。
+- 编译：GitHub（私有仓库 brain-lake 和知识仓库）+ Claude 云端定时任务，云端会话本身就是编译器，不需要 claude CLI 登录；能推送两个仓库的 main。
+- 本机：Claude Code / 桌面版的会话 hook、Python 3.10+、git、一份 brain-lake 克隆。
 
 ## 与已有 Skill 的关系
 

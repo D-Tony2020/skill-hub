@@ -506,7 +506,8 @@ class TestCloudCompile(LakeBase):
         conn.close()
         seed = {p.relative_to(stage).as_posix(): p.read_text(encoding="utf-8") for p in stage.rglob("*") if p.is_file()}
         seed.update({
-            "feishu/items/im/2026-12.jsonl": json.dumps(im("om_c1", "2026-12-03 09:00", "甲乙丙说下周验收"), ensure_ascii=False) + "\n",
+            "feishu/items/im/2026-12.jsonl": json.dumps(im("om_c1", "2026-12-03 09:00", "甲乙丙说下周验收"), ensure_ascii=False) + "\n"
+                                             + json.dumps(im("om_c2", "2026-12-03 10:00", "下周三上线，预算二十万"), ensure_ascii=False) + "\n",
             "feishu/state.json": '{"im": {"last_ok": "2026-12-03 21:00", "fail_count": 0}}\n',
             "config/aliases.yml": "customers:\n  JY: 甲乙丙\n",
             "claude/cards/2026-12-03-aaaaaaaa.md": card_md(SID, "2026-12-03", "卡一"),
@@ -536,7 +537,8 @@ class TestCloudCompile(LakeBase):
             return r
         common = ["--lake", str(lake), "--brain", str(brain)]
         prep = json.loads(run("cloud-prepare", *common, "--date", "2026-12-03").stdout)
-        self.assertEqual((prep["status"], prep["cards"], prep["sessions"], prep["feishu"]["im"]), ("ok", 3, 1, 1))
+        self.assertEqual((prep["status"], prep["cards"], prep["sessions"], prep["feishu"]["im"]), ("ok", 3, 1, 2))
+        self.assertEqual(prep["mode"], "final")                                  # 补编往日：定稿
         digest = Path(prep["digest"]).read_text(encoding="utf-8")
         self.assertIn("claude/cards/2026-12-03-aaaaaaaa.md", digest)
         self.assertIn("甲乙丙说下周验收", digest)
@@ -546,6 +548,9 @@ class TestCloudCompile(LakeBase):
         self.assertIn("Tester", prompt)
         self.assertNotIn("<!-- if:", prompt)
         self.assertNotIn("不要运行 git：提交由", prompt)                 # 本机段落不出现在云端提示词里
+        self.assertIn("探针自测", prompt)                                  # 定稿段落
+        self.assertNotIn("一个文件都不要改", prompt)                        # 增量段落不出现
+        self.assertIn("今天第一次编译", digest)
         got = json.loads(run("kb", "--lake", str(lake), "get", "om_c1", "--context", "2").stdout)
         self.assertEqual(got["item"]["id"], "im:om_c1")
         # 编译期间本机又更新了卡二：收尾时不能删
@@ -554,20 +559,45 @@ class TestCloudCompile(LakeBase):
         jp = brain / "journal/2026/12/2026-12-03.md"
         jp.parent.mkdir(parents=True, exist_ok=True)
         body = ("---\nid: journal-2026-12-03\ntype: journal\nvisibility: private\nas_of: 2026-12-03T22:00+08:00\n---\n\n# 2026-12-03\n\n"
-                "- 【事实】甲乙丙下周验收 ← ev:feishu/im/om_c1\n- 【事实】改了解析器 ← ev:claude/" + SID + "\n")
+                "- 【事实】甲乙丙下周验收 ← ev:feishu/im/om_c1\n- 【事实】改了解析器 ← ev:claude/" + SID + "\n"
+                "- 【陈述·张三 12-03】JY 下周三（12-10）上线，预算 20 万 ← ev:feishu/im/om_c2\n")
         jp.write_text(body, encoding="utf-8")
+        logf = brain / "log/2026-12.md"
+        logf.parent.mkdir(parents=True, exist_ok=True)
+        logf.write_text(B.log_header("2026-12") + "\n## [2026-12-03 22:20] 定稿 | JY 上线时间\n- 改动：日回顾\n", encoding="utf-8")
         refs = [{"ev": "ev:feishu/im/om_c1", "source": "feishu", "kind": "im", "container": "JY 项目群", "ts": "2026-12-03 09:00",
                  "author": "", "url": "", "note": "验收时间", "visibility": "private"},
+                {"ev": "ev:feishu/im/om_c2", "source": "feishu", "kind": "im", "container": "JY 项目群", "ts": "2026-12-03 10:00",
+                 "author": "", "url": "", "note": "上线时间", "visibility": "private"},
                 {"ev": f"ev:claude/{SID}", "source": "claude", "kind": "session", "container": "claude-code", "ts": "",
                  "author": "Tester", "url": "", "note": "解析器", "visibility": "private"}]
         (brain / "evidence/refs.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in refs), encoding="utf-8")
         bad = run("cloud-finish", *common, "--date", "2026-12-03", ok=False)
         self.assertEqual(bad.returncode, 1)
         self.assertIn("真名", bad.stdout)
+        self.assertIn("日期 12-10", bad.stdout)                           # 硬锚点：12-03（周四）的"下周三"是 12-09
+        self.assertNotIn("20", "".join(e for e in json.loads(bad.stdout)["errors"] if "金额" in e))   # "二十万"对得上"20 万"
         self.assertEqual(remote_files(brain_bare, "journal"), {})       # 校验没过，什么都没推
-        jp.write_text(body.replace("甲乙丙", "JY"), encoding="utf-8")
+        jp.write_text(body.replace("甲乙丙", "JY").replace("12-10", "12-09"), encoding="utf-8")
+        # 定稿：探针自测
+        sample = json.loads(run("probe-sample", *common, "--date", "2026-12-03").stdout)
+        self.assertGreaterEqual(sample["count"], 2)
+        self.assertIn("ev:feishu/im/om_c2", [x["ev"] for x in sample["items"]])
+        pin = TMP / "probes-in.json"
+        pin.write_text(json.dumps([{"ev": "ev:feishu/im/om_c2", "question": "JY 哪天上线", "expected": "12-09", "answer": "库里没有",
+                                    "verdict": "漏"}], ensure_ascii=False), encoding="utf-8")
+        badp = run("probe-record", *common, "--date", "2026-12-03", "--file", str(pin), ok=False)
+        self.assertIn("fixed", badp.stdout)                                 # 判了漏要说补没补
+        pin.write_text(json.dumps([{"ev": "ev:feishu/im/om_c2", "question": "JY 哪天上线", "expected": "12-09", "answer": "库里没有",
+                                    "verdict": "漏", "fixed": True, "answered_by": "subagent"},
+                                   {"ev": "ev:feishu/im/om_c1", "question": "JY 什么时候验收", "expected": "下周", "answer": "下周验收",
+                                    "verdict": "对", "answered_by": "subagent"}], ensure_ascii=False), encoding="utf-8")
+        rec = json.loads(run("probe-record", *common, "--date", "2026-12-03", "--file", str(pin)).stdout)
+        self.assertEqual((rec["stats"]["对"], rec["stats"]["漏"], rec["stats"]["unfixed"]), (1, 1, 0))
         fin = json.loads(run("cloud-finish", *common, "--date", "2026-12-03").stdout)
         self.assertEqual(fin["status"], "ok", fin)
+        self.assertEqual(fin["probe"]["total"], 2)
+        self.assertIn("state/probes/2026-12-03.json", remote_files(lake_bare, "state"))
         self.assertTrue(fin["brain"]["pushed"])
         self.assertIn("journal/2026/12/2026-12-03.md", remote_files(brain_bare))
         self.assertEqual(fin["lake"]["deleted"], ["claude/cards/2026-12-03-aaaaaaaa.md", "claude/cards/2026-12-03-cccccccc.md"])
@@ -580,6 +610,32 @@ class TestCloudCompile(LakeBase):
         st = json.loads(run("status", "--lake", str(lake)).stdout)
         self.assertIn("2026-12-03", st["compiled"])
         self.assertFalse((lake / "claude/cards/2026-12-03-aaaaaaaa.md").exists())   # 本地克隆也快进了
+        # 同一天再编一次（白天增量）：编译输入只展开上次编译之后新进湖的消息
+        sh("-C", str(other), "pull", "-q", "origin", "main")
+        items = (other / "feishu/items/im/2026-12.jsonl").read_text(encoding="utf-8")
+        items += json.dumps(im("om_c3", "2026-12-03 15:00", "测试环境已部署完"), ensure_ascii=False) + "\n"
+        sess_rel = next(p.relative_to(other).as_posix() for p in (other / "claude/sessions").rglob(f"{SID}.json"))
+        sess = json.loads((other / sess_rel).read_text(encoding="utf-8"))
+        first_turn = sess["items"][0]["body"]
+        extra = dict(sess["items"][-1], id=f"claude:{SID}#99", body="新的一轮：解析器上线了", ts="2026-12-03 16:00",
+                     origin_updated="2026-12-03 16:00")
+        sess["items"].append(extra)
+        L.overlay_push(other, {"feishu/items/im/2026-12.jsonl": items.encode("utf-8"),
+                               sess_rel: json.dumps(sess, ensure_ascii=False, indent=1).encode("utf-8")})
+        prep2 = json.loads(run("cloud-prepare", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout)
+        self.assertEqual(prep2["mode"], "incremental")
+        digest2 = Path(prep2["digest"]).read_text(encoding="utf-8")
+        self.assertIn("已经编过一次", digest2)
+        self.assertIn("测试环境已部署完", digest2)
+        self.assertNotIn("下周三上线", digest2)                              # 编过的消息只列条数
+        self.assertIn("已在之前的编译里处理过", digest2)
+        self.assertIn("新的一轮：解析器上线了", digest2)                      # 会话的新轮次展开
+        self.assertIn("更早的已编过", digest2)
+        self.assertNotIn(first_turn[:30], digest2)                          # 编过的轮次不再展开
+        prompt2 = run("cloud-daily", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout
+        self.assertIn("一个文件都不要改", prompt2)
+        self.assertNotIn("探针自测（收尾前做", prompt2)
+        self.assertIn("--intraday", prompt2)                                # 收尾命令带上 --intraday
 
     def test_pick_dates_reads_lake_state(self):
         lake = TMP / "lake-dates"
@@ -642,6 +698,103 @@ class TestCloudCompile(LakeBase):
         self.assertTrue(B._changed_since(repo, first, ("state",)))
         self.assertTrue(B._changed_since(repo, None, B.INTRADAY_INPUTS))     # 没有参照，当作有变化
         self.assertTrue(B._changed_since(repo, "0" * 40, B.INTRADAY_INPUTS))  # 参照提交不存在，当作有变化
+
+
+import guards as G  # noqa: E402
+
+
+class TestGuards(unittest.TestCase):
+    def test_markers(self):
+        bad = G.marker_problems("【判断·Agent】x【陈述】y【事实·Dean】【建议·Dean】【未知·待查】【推断】【决策·Dean】")
+        self.assertEqual(len(bad), 7)
+        self.assertEqual(G.marker_problems("【事实】a【陈述·张三 12-01】b【判断】c【建议·Agent】d【未知】e【未知·冲突】f【待 Dean 补】"), [])
+
+    def test_levels(self):
+        text = "## 已验证到哪一级\n| 级别 | 内容 |\n|---|---|\n| 已产出 | a |\n| 生产环境验证 | b |\n| 客户反馈（不计级） | c |\n## 风险\n| 生产 | x |\n"
+        self.assertEqual([n for n, _ in G.level_problems(text, None)], [5])
+        self.assertEqual(G.level_problems(text, {4}), [])               # 只查新增的行
+
+    def test_numbers_and_dates(self):
+        self.assertEqual((G.cn_to_int("两千"), G.cn_to_int("十一"), G.cn_to_int("一百二十")), (2000, 11, 120))
+        self.assertEqual(G.normalize_numbers("排了三次，预算二十万，百分之八十，1,200 元"), "排了3次，预算20万，80%，1200 元")
+        src = G.Source([("项目进度来讲的话，下个礼拜一正式启用，排了三次，托管率百分之八十", B.datetime(2026, 11, 27).date())])
+        ok = "- 【陈述·张三 11-27】下周一（11-30）正式启用，排了 3 次，托管率 80% ← ev:feishu/im/om_x"
+        self.assertEqual(G.anchor_problems(ok, [src]), ([], []))
+        errs, _ = G.anchor_problems(ok.replace("11-30", "12-01").replace("80%", "85%"), [src])
+        self.assertEqual(len(errs), 2)
+        self.assertIn("12-01", errs[0])
+        self.assertIn("85", errs[1])
+        # 原文"9 月 17 日"带空格也认得
+        self.assertEqual(G.anchor_problems("- 【陈述·张三】9-17 现场交流 ← ev:x", [G.Source([("周报：9 月 17 日 现场交流", None)])]), ([], []))
+        # 时刻、序数、路径、提交号、列表编号不算锚点
+        self.assertFalse(any(G.anchors("1. 20:22 上云第 1 步，见 skills/a/b.py 和 4d885ab").values()))
+        # 两位以上的普通数字对不上只给警告
+        self.assertEqual(G.anchor_problems("- 【事实】建了 11 个节点 ← ev:x", [src]), ([], ["数字 11"]))
+
+    def test_line_diff(self):
+        added, removed, n = G.line_diff("a\nb\nc\n", "a\nB\nc\nd\n")
+        self.assertEqual((added, removed, n), ([(2, "B"), (4, "d")], 1, 3))
+        self.assertEqual(G.line_diff(None, "x\ny")[0], [(1, "x"), (2, "y")])
+
+
+class TestValidateGuards(Base):
+    def setUp(self):
+        self.repo = TMP / f"brain-guards-{self._testMethodName}"
+        shutil.rmtree(self.repo, ignore_errors=True)
+        make_brain(self.repo)
+        card = self.repo / "projects/jy/card.md"
+        card.parent.mkdir(parents=True)
+        body = "\n".join(f"- 条目 {i}" for i in range(20))
+        card.write_text("---\nid: proj-jy\ntype: project-card\nvisibility: private\nas_of: 2026-12-03T15:00+08:00\n---\n\n"
+                        "## 现在在哪一步\n- 【判断·Agent】旧内容里的错标记不拦\n" + body + "\n", encoding="utf-8")
+        sh("-C", str(self.repo), "add", "-A")
+        sh("-C", str(self.repo), "commit", "-q", "-m", "card")
+        self.cfg = dict(self.cfg, brain_repo=str(self.repo))
+
+    def log(self, *lines):
+        f = self.repo / "log/2026-12.md"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(B.log_header("2026-12") + "\n## [2026-12-04 10:20] 增量 | 测试\n" + "".join(f"- {l}\n" for l in lines), encoding="utf-8")
+
+    def errors(self):
+        return "\n".join(B.validate(self.cfg)["errors"])
+
+    def test_log_required_and_markers_on_new_lines_only(self):
+        card = self.repo / "projects/jy/card.md"
+        card.write_text(card.read_text(encoding="utf-8") + "- 【陈述】新加一条\n", encoding="utf-8")
+        e = self.errors()
+        self.assertIn("追加本轮日志", e)
+        self.assertIn("【陈述】：要写清是谁说的", e)
+        self.assertNotIn("判断·Agent", e)                                    # 旧行不拦
+        card.write_text(card.read_text(encoding="utf-8").replace("【陈述】新加", "【陈述·张三】新加"), encoding="utf-8")
+        self.log("改动：projects/jy/card.md")
+        self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
+
+    def test_churn_and_delete_need_declaration(self):
+        card = self.repo / "projects/jy/card.md"
+        text = card.read_text(encoding="utf-8")
+        card.write_text("\n".join(l for l in text.splitlines() if "条目 1" not in l and "条目 2" not in l) + "\n", encoding="utf-8")
+        self.log("改动：projects/jy/card.md")
+        self.assertIn("超过三成", self.errors())
+        self.log("改动：projects/jy/card.md", "大改：projects/jy/card.md（合并重复条目）")
+        self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
+        card.unlink()
+        self.log("改动：无")
+        self.assertIn("删除：projects/jy/card.md", self.errors())
+        self.log("删除：projects/jy/card.md（并入别的卡）")
+        self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
+
+    def test_now_size_limit(self):
+        now = self.repo / "now.md"
+        now.write_text(now.read_text(encoding="utf-8") + "字" * (G.NOW_MAX + 10) + "\n", encoding="utf-8")
+        self.log("改动：now.md")
+        self.assertIn("超过上限", self.errors())
+
+    def test_mechanical_journal_writes_log(self):
+        B.prepare(self.cfg, "2026-12-03")
+        B.mechanical_journal(self.cfg, "2026-12-03", "测试")
+        self.assertTrue(list((self.repo / "log").glob("*.md")))
+        self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
 
 
 class TestPublish(unittest.TestCase):

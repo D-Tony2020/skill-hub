@@ -37,6 +37,7 @@ CARDS_DIR = "claude/cards"
 EXPORTS_DIR = "exports/claude-ai"
 ALIASES = "config/aliases.yml"
 STATE = "state/second-brain.json"
+PROBES_DIR = "state/probes"            # 每晚定稿的探针自测结果
 SESSION_FORMAT = "second-brain/session@1"
 
 OUTBOX = SB_HOME / "outbox"

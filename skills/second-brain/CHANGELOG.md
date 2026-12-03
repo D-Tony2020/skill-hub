@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 - 2026-12-04
+
+参考开源社区的 Agent 记忆系统（Karpathy 的 LLM 维基、Anthropic 的记忆分层、Letta、Graphiti、ACE、SoMem、Eywa）打磨编译：AI 管内容，代码守边界。
+
+- 编译提示词重写（`references/compile-prompt.md`）：先讲这个仓库给谁用、"会不会改变下一步怎么做"这一条取舍标准，少列死规则；分**增量**（白天每小时，只处理新原料，只改条目不整篇重写，没值得写的就一个文件都不改）和**定稿**（21:45 以后 / 补编往日：收拢日回顾、复核今天写的结论、探针自测）两种模式；现状被推翻时旧说法挪进 timeline；达到门槛可以新建 stub 项目卡；now.md「在跑的自动化」照知识仓库的 `.brain/automations.yml` 写；加示范。
+- 编译输入：同一天第二次起只展开上次编译之后新进湖的飞书消息和有更新的会话（按记下的 brain-lake HEAD 做 git diff），更早的只列条数；开头写明模式和范围。
+- 新增 `scripts/guards.py`，`validate` 新增护栏（只查本轮新增或改动的行）：编译日志 `log/<YYYY-MM>.md` 必须追加；一轮删改超过三成要声明「大改」，删文件要声明「删除」；标记白名单；进展分级白名单；now.md 正文 5000 字上限；硬锚点核验（日期、金额、百分比要能在引用的原文里找到，相对日期按原文日期换算）。
+- 新增 `brain.py probe-sample` / `probe-record`：定稿时按规则从当天原料抽题（不看仓库写了什么），只读知识仓库作答，判对 / 漏 / 错 / 不必收；结果随 `cloud-finish` 推到 brain-lake 的 `state/probes/<日期>.json`。
+- `cloud-daily` / `cloud-prepare` 新增 `--mode incremental|final`；提示词里的收尾命令在白天模式下带上 `--intraday`（之前漏了，漏编日期的提示会按非白天规则算）；机械汇总也写日志；`log` 加入 frontmatter type。
+
 ## 0.4.0 - 2026-12-03
 
 - 新增 publish.py：按 audiences.yml 从知识仓库生成团队派生仓库（brain-team）的内容；删私有段落、改写引用（飞书链接 / 内部依据）、生成读者版 AGENTS.md 和代号对照、泄漏检查不过整次取消、内容没变不写

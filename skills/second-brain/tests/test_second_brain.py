@@ -37,6 +37,7 @@ import sbcommon  # noqa: E402
 import sessions as S  # noqa: E402
 import session_card as C  # noqa: E402
 import brain as B  # noqa: E402
+import publish as P  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -641,6 +642,71 @@ class TestCloudCompile(LakeBase):
         self.assertTrue(B._changed_since(repo, first, ("state",)))
         self.assertTrue(B._changed_since(repo, None, B.INTRADAY_INPUTS))     # 没有参照，当作有变化
         self.assertTrue(B._changed_since(repo, "0" * 40, B.INTRADAY_INPUTS))  # 参照提交不存在，当作有变化
+
+
+class TestPublish(unittest.TestCase):
+    def make(self, root: Path, extra: dict | None = None) -> Path:
+        brain = root / "brain"
+        files = {
+            ".brain/audiences.yml": ("audiences:\n  fde:\n    repo: brain-team\n    readers: []\n    include:\n"
+                                     "      - { visibility: team }\n      - { visibility: \"project:*\", tag: fde }\n"),
+            ".brain/redact.yml": "publish_rewrite:\n  drop_files: ['me/people.md', 'now.md']\n",
+            "index.md": "---\nid: index\ntype: index\nvisibility: team\nas_of: 2026-12-04T10:00+08:00\n---\n\n# index\n",
+            "now.md": "---\nid: now\ntype: now\nvisibility: private\nas_of: 2026-12-04T10:00+08:00\n---\n\n私密现状\n",
+            "me/people.md": "---\nid: p\ntype: profile\nvisibility: team\nas_of: 2026-12-04T10:00+08:00\n---\n\n人物\n",
+            "projects/x/card.md": ("---\nid: px\ntype: project-card\nvisibility: project:x\ntags: [fde]\n"
+                                   "as_of: 2026-12-04T10:00+08:00\nsources:\n  - ev:feishu/im/om_1\n  - ev:granola/not_1\n"
+                                   "reviewed: false\n---\n\n- 【事实】上线了 ← ev:feishu/im/om_1、ev:granola/not_1\n"
+                                   "<!-- private -->\n## 商务\n预算 20 万\n<!-- /private -->\n- 结尾\n"),
+            "projects/y/card.md": "---\nid: py\ntype: project-card\nvisibility: project:y\nas_of: 2026-12-04\n---\n\n非 FDE\n",
+            "projects/z/card.md": ("---\nid: pz\ntype: project-card\nvisibility: project:z\ntags: [fde]\nshare: false\n"
+                                   "as_of: 2026-12-04\n---\n\n不想对外\n"),
+            "evidence/refs.jsonl": json.dumps({"ev": "ev:feishu/im/om_1", "url": "https://feishu.example/om_1"}) + "\n",
+            **(extra or {}),
+        }
+        for rel, text in files.items():
+            p = brain / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        return brain
+
+    def test_publish_filters_rewrites_and_is_idempotent(self):
+        root = TMP / "pub1"
+        brain = self.make(root)
+        aliases = root / "aliases.yml"
+        aliases.write_text("customers:\n  JY: 甲乙丙\nroles:\n  JY:\n    排产员: 小明同学\n", encoding="utf-8")
+        out = root / "team"
+        (out / ".github").mkdir(parents=True)
+        (out / ".github" / "keep.yml").write_text("x", encoding="utf-8")
+        res = P.publish(brain, out, "fde", aliases, "abc", check=False)
+        self.assertEqual((res["status"], res["changed"]), ("ok", True))
+        self.assertTrue((out / "index.md").exists())
+        self.assertFalse((out / "now.md").exists())
+        self.assertFalse((out / "me/people.md").exists())
+        self.assertFalse((out / "projects/y/card.md").exists())   # 没有 fde 标签
+        self.assertFalse((out / "projects/z/card.md").exists())   # share: false
+        card = (out / "projects/x/card.md").read_text(encoding="utf-8")
+        self.assertIn("[ev:feishu/im/om_1](https://feishu.example/om_1)", card)
+        self.assertIn(P.INTERNAL_MARK, card)
+        self.assertNotIn("ev:granola", card)
+        self.assertNotIn("预算", card)
+        self.assertNotIn("reviewed:", card)
+        self.assertIn("published:", card)
+        self.assertIn("| JY | 甲乙丙 |", (out / "entities/代号对照.md").read_text(encoding="utf-8"))
+        self.assertTrue((out / "AGENTS.md").exists() and (out / "MANIFEST.json").exists())
+        self.assertTrue((out / ".github" / "keep.yml").exists())   # 派生仓库自己的 workflow 不动
+        res2 = P.publish(brain, out, "fde", aliases, "def", check=False)
+        self.assertFalse(res2["changed"])
+
+    def test_publish_refuses_on_leak(self):
+        root = TMP / "pub2"
+        brain = self.make(root, {"playbooks/a.md": ("---\nid: a\ntype: playbook\nvisibility: team\nas_of: 2026-12-04\n---\n\n"
+                                                    "token: abcdefghijklmnop\n")})
+        out = root / "team"
+        res = P.publish(brain, out, "fde", None, "abc", check=False)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("playbooks/a.md", res["leaks"])
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

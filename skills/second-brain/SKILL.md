@@ -98,6 +98,16 @@ frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agen
 - 卡没出现在 brain-lake：看 `cards.log`；会话只有定时任务消息、或没有新的用户消息时不写卡是正常的；队列里有文件说明还没推出去，`python $S/session_card.py push` 手动推一次看报错。
 - 云端说"最近几天都已编译过"但其实没编：看 `state/second-brain.json` 的 `compiled`（只有北京时间 21:45 以后编的才算编完）；补编用 `--date`。
 
+## 发布给团队（brain-team）
+
+`python $S/publish.py --brain <知识仓库> --out <派生仓库检出> --audience fde [--aliases <brain-lake>/config/aliases.yml] [--source-commit <sha>] [--check]`
+
+- 受众和选文件规则在知识仓库的 `.brain/audiences.yml`：visibility 命中 include 规则（例如 `team`，或 `project:*` 且 tags 含 `fde`）才收；写 `share: false` 的不收；私有文件、日回顾、inbox、证据总表、`.brain/` 一律不收。
+- 改写：删 `<!-- private -->` 段落；飞书 / GitLab / GitHub 的 `ev:` 换成可点的链接（取自 `evidence/refs.jsonl`），Granola / Claude 会话 / 本机文件换成"〔内部依据〕"；frontmatter 去掉内部引用和 `reviewed`，加 `published`。
+- 生成读者版 `AGENTS.md`、`README.md`、`MANIFEST.json`，给了 `--aliases` 再生成 `entities/代号对照.md`（只含客户）。派生仓库里的 `.git/`、`.github/` 不动。
+- 输出里有密钥、手机号、证件号、残留私有标记或对照表里的人名，整次发布取消、不写文件（退出码 1）。内容和现有的一样（不算生成时间）就不写，`changed: false`。
+- 审核关卡是派生仓库的 PR：发布内容推到派生仓库的固定分支，那边的 workflow 开 PR，Dean 合并才算发布。知识仓库里的 `publish-team` workflow 在 main 有改动时自动跑这一套。
+
 ## 旧流程（已废弃）
 
 本机无人值守编译 `brain.py compile --runner claude` / `brain.py daily` 仍然保留，给没有 brain-lake 的环境用；Windows 计划任务脚本已删除。

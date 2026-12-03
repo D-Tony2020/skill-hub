@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 - 2026-12-03
+
+- 新增 publish.py：按 audiences.yml 从知识仓库生成团队派生仓库（brain-team）的内容；删私有段落、改写引用（飞书链接 / 内部依据）、生成读者版 AGENTS.md 和代号对照、泄漏检查不过整次取消、内容没变不写
+
 ## 0.3.0 - 2026-12-03
 
 - 云端白天每小时增量编译：cloud-daily / cloud-prepare / cloud-finish 新增 --intraday；当天 21:45 以后定稿，之前只在 brain-lake 或 inbox 有新原料时编（按 state/second-brain.json 记下的 HEAD 判断），没有就直接结束

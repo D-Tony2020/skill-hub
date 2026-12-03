@@ -206,7 +206,8 @@ def render_card(cfg: dict, repo: Path, sess: S.Session, turns: list, start: int,
     for k in CARD_KEYS:
         items = sec.get(k) or []
         body.append(f"## {k}\n")
-        body += [f"- {sanitize_for_brain(x, aliases)}" for x in items] if items else ["- 无" if k in ("外部动作", "纠错") else "- （未抽取到，编译时回原文核对）"]
+        body += [f"- {sanitize_for_brain(x, aliases)}" for x in items] if items else \
+            ["- 无" if k in ("产出", "外部动作", "输入材料", "纠错") else "- （未抽取到，编译时回原文核对）"]
         body.append("")
     return "\n".join(fm) + "\n\n" + "\n".join(meta) + "\n" + "\n".join(body)
 

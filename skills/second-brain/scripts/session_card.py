@@ -161,7 +161,8 @@ def llm_sections(cfg: dict, sess: S.Session, turns: list) -> dict | None:
     prompt = LLM_PROMPT.format(title=sess.title, cwd=rel_home(sess.cwd), digest=digest)
     work = SB_HOME / "work"
     work.mkdir(parents=True, exist_ok=True)
-    cmd = [bin_path, "-p", "--output-format", "json", "--max-turns", "1", "--tools", ""]
+    # 提示词走 stdin（--tools 是变长参数，放在命令行末尾会把提示词吞掉）；不留转录、不起 MCP
+    cmd = [bin_path, "-p", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--tools", ""]
     if cfg.get("card_model"):
         cmd += ["--model", cfg["card_model"]]
     try:

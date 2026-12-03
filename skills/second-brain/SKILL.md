@@ -16,7 +16,7 @@ license: Proprietary
 | --- | --- | --- |
 | GitHub Actions（不在本 Skill） | 飞书增量同步进 brain-lake 的 `feishu/` | brain-lake 仓库里的工作流 |
 | 本机 Claude Code / 桌面版 | 会话结束写会话卡，把卡和过滤后的会话推到 brain-lake；会话开始补推漏掉的、拉取知识仓库 | SessionEnd / SessionStart hook |
-| Claude 云端定时任务（北京时间 22:00） | 克隆知识仓库、brain-lake、skill-hub，会话本身就是编译器 | `brain.py cloud-daily` → 照提示词编译 → `brain.py cloud-finish` |
+| Claude 云端定时任务（北京时间 09:20–22:20 每小时） | 克隆知识仓库、brain-lake、skill-hub，会话本身就是编译器；白天有新原料就增量编当天，22:20 那次定稿 | `brain.py cloud-daily --intraday` → 照提示词编译 → `brain.py cloud-finish --intraday` |
 
 ## brain-lake 目录约定
 
@@ -36,17 +36,17 @@ state/second-brain.json                 编译状态：编过哪些日期、上�
 
 ## 云端每日编译
 
-云端定时任务（北京时间 22:00）里依次运行：
+云端定时任务（北京时间 09:20–22:20 每小时一次）里依次运行：
 
-1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字>`
-   - 先把两个检出快进到远端最新；选日期：21:45 以后编今天，之前编昨天；最近 3 天漏编的也会补，一次编一天。都编过就只打印一句"不需要做任何事"。
+1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字> --intraday`
+   - 先把两个检出快进到远端最新；选日期：先补前两天漏编的；当天在 21:45 以后必编（定稿），之前只在上次编译后有新原料时编（brain-lake 的 `feishu/items`、`claude/`、`exports/`、`config/`，或知识仓库 `inbox/` 有新提交，靠 `state/second-brain.json` 里记下的两个 HEAD 判断）。不加 `--intraday` 时仍是老规则：21:45 以后编今天，之前编昨天。没有要编的就只打印一句"不需要做任何事"。
    - 生成编译输入 `~/.second-brain/runs/<日期>/digest.md`，打印填好变量的编译提示词（`references/compile-prompt.md` 的云端段落）。
 2. 会话照提示词写日回顾 `journal/YYYY/MM/<日期>.md`、只把影响后续行动的变化写进 `now.md` 和项目卡、登记 `evidence/refs.jsonl`；用 Granola 连接器查当天的会；不自己运行 git。
 3. `brain.py validate --lake … --brain …` 直到通过，然后 `brain.py cloud-finish --lake … --brain … --date <日期>`：
    - 再校验一次，不通过不提交、不推（改好再跑）；
    - 删掉知识仓库 `inbox/` 里已并入的卡，一天一个 commit，远端有新提交先 rebase，推到 `main`（不管检出的是哪个分支；配置 `brain_branch` 可改）；
    - 知识仓库推上去以后，删掉 brain-lake 里已并入、且之后没被本机改过的会话卡，写 `state/second-brain.json`，推回 brain-lake。
-   - 输出里有 `next` 时还有漏编的日期，照着再编一天。
+   - 输出里有 `next` 时还有漏编的日期，照着再编一天。白天模式要给 `cloud-finish` 也加 `--intraday`。
 4. 查原文：`brain.py kb --lake … search "词" --since D` / `kb --lake … get <id> --context 5`（飞书），`sessions.py --lake … get <sid> --whole`（Claude 会话），也可以直接 Grep brain-lake。
 
 前提：云端环境有 Python 3.10+ 和 git，能推送知识仓库和 brain-lake 的 `main`（Claude 云端默认只允许推 `claude/` 前缀分支时，要给这两个仓库打开不限分支推送）；挂上 Granola 连接器。`--owner` 也可以用环境变量 `SECOND_BRAIN_OWNER`，或写在 `state/second-brain.json` 的 `owner`。

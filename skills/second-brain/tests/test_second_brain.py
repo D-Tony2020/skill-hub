@@ -593,6 +593,55 @@ class TestCloudCompile(LakeBase):
         B.save_status(compiled={d: {"at": f"{d} 22:05"} for d in days})
         self.assertEqual(B.pick_dates(None), [])
 
+    def test_pick_dates_intraday(self):
+        lake = TMP / "lake-intraday"
+        (lake / "state").mkdir(parents=True, exist_ok=True)
+        L.activate(lake)
+        orig_now, orig_new = B.now_bj, B._has_new_inputs
+        new_inputs = {"v": False}
+        B._has_new_inputs = lambda ref, cfg=None: new_inputs["v"]
+        try:
+            day = B.datetime(2026, 12, 4, 10, 20, tzinfo=sbcommon.BJ)
+            B.now_bj = lambda: day
+            prev = ["2026-12-02", "2026-12-03"]
+            B.save_status(compiled={d: {"at": f"{d} 22:20", "lake_head": "x"} for d in prev}, since="2026-12-02")
+            self.assertEqual(B.pick_dates(None, intraday=True), [])                 # 白天、没有新原料
+            new_inputs["v"] = True
+            self.assertEqual(B.pick_dates(None, intraday=True), ["2026-12-04"])     # 白天、有新原料
+            self.assertEqual(B.pick_dates(None), [])                                # 不开 intraday：白天只看昨天，昨天已编完
+            st = B.load_status()
+            st["compiled"]["2026-12-04"] = {"at": "2026-12-04 10:25", "lake_head": "y"}
+            B.save_status(compiled=st["compiled"])
+            new_inputs["v"] = False
+            self.assertEqual(B.pick_dates(None, intraday=True), [])                 # 白天编过、之后没新原料
+            B.now_bj = lambda: B.datetime(2026, 12, 4, 22, 20, tzinfo=sbcommon.BJ)
+            self.assertEqual(B.pick_dates(None, intraday=True), ["2026-12-04"])     # 21:45 以后必编（定稿）
+            st["compiled"]["2026-12-04"] = {"at": "2026-12-04 22:21"}
+            B.save_status(compiled=st["compiled"])
+            self.assertEqual(B.pick_dates(None, intraday=True), [])                 # 定稿后当天不再编
+            B.now_bj = lambda: B.datetime(2026, 12, 6, 9, 20, tzinfo=sbcommon.BJ)
+            self.assertEqual(B.pick_dates(None, intraday=True), ["2026-12-05"])     # 前一天漏编先补；今天没新原料
+        finally:
+            B.now_bj, B._has_new_inputs = orig_now, orig_new
+
+    def test_changed_since_paths(self):
+        repo = TMP / "changed-since"
+        shutil.rmtree(repo, ignore_errors=True)
+        repo.mkdir(parents=True)
+        sh("-C", str(repo), "init", "-q")
+        for rel, msg in (("feishu/items/im/a.jsonl", "c1"), ("state/second-brain.json", "c2")):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(msg, encoding="utf-8")
+            sh("-C", str(repo), "add", "-A")
+            sh("-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg)
+        first = subprocess.run(["git", "-C", str(repo), "rev-list", "--max-parents=0", "HEAD"],
+                               capture_output=True, text=True).stdout.strip()
+        self.assertFalse(B._changed_since(repo, first, B.INTRADAY_INPUTS))   # 只动了 state/，不算新原料
+        self.assertTrue(B._changed_since(repo, first, ("state",)))
+        self.assertTrue(B._changed_since(repo, None, B.INTRADAY_INPUTS))     # 没有参照，当作有变化
+        self.assertTrue(B._changed_since(repo, "0" * 40, B.INTRADAY_INPUTS))  # 参照提交不存在，当作有变化
+
 
 if __name__ == "__main__":
     unittest.main()

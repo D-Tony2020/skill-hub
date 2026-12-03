@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""second-brain 每日编译：读当天增量（飞书湖、Claude 会话湖、会话卡、Granola），写日回顾，
+只把影响后续行动的变化更新进 now.md 和项目卡，每条结论挂 ev: 并登记 evidence/refs.jsonl；
+校验（frontmatter、引用可解析、无密钥、无客户真名）通过后 commit + push 到 main。
+
+子命令（stdout 只输出一个 JSON）：
+  init --brain <仓库> [--owner 名字] [--cards-since YYYY-MM-DD]   写 ~/.second-brain/config.json
+  install-hook [--remove]          在 ~/.claude/settings.json 注册 / 移除 SessionEnd 会话卡 hook
+  prepare [--date D]               生成当天编译输入 ~/.second-brain/runs/<D>/digest.md（只在本机）
+  compile [--date D] [--runner auto|claude|none]
+                                   claude：无人值守跑 claude -p 编译；none：只做机械汇总；auto：CLI 已登录用 claude
+  validate [--all] [--paths ...]   校验仓库里改动的文件（--all 全部）
+  commit [--date D] [--no-push]    删掉已并入的会话卡，提交并推送
+  daily [--date D] [--runner ...] [--no-push]
+                                   计划任务入口：收割 → 解析导出包 → 补会话卡 → prepare → compile → validate → commit
+  status                           上次每日任务的结果
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sbcommon import (MASK, PHONE, IDCARD, SB_HOME, SECRET_KV, SECRET_PATTERNS, SECRET_ZH, SKILL_DIR, FileLock,  # noqa: E402
+                      brain_repo, clean_child_env, clip, day_bounds, emit, find_claude_bin, find_real_names, fmt,
+                      iso_min, lake_db, load_aliases, load_config, load_project_map, log_line, meta_get, now_bj,
+                      parse_ts, path_of, project_for_chat, sanitize_for_brain, save_config, yaml_file, yaml_load)
+import sessions as S  # noqa: E402
+import session_card as C  # noqa: E402
+
+RUNS = SB_HOME / "runs"
+LOGF = SB_HOME / "logs" / "daily.log"
+STATUS = SB_HOME / "status.json"
+COMPILE_MARK = "[second-brain:compile]"
+TYPES = {"index", "now", "project-card", "decisions", "timeline", "evidence-index", "entity", "domain", "playbook",
+         "eval", "journal", "profile", "session-card"}
+EV_RE = re.compile(r"ev:[A-Za-z0-9_\-]+/[^\s，。、；;：:）)\]】`\"'<>|]+")
+EV_FORMAT = re.compile(r"^ev:(feishu/(im|doc|minutes|calendar|task|approval)/[A-Za-z0-9_\-#@.:]+|granola/[A-Za-z0-9_\-]+|"
+                       r"claude/[0-9A-Za-z\-]{8,}|local/\S+|gitlab/\S+|github/\S+)$")
+
+
+def today() -> str:
+    return now_bj().strftime("%Y-%m-%d")
+
+
+def git(repo: Path, *args, check=True, input_text=None) -> subprocess.CompletedProcess:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", input=input_text)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args[:3])} 失败：{(r.stderr or r.stdout).strip()[-400:]}")
+    return r
+
+
+# ---------------- init / install-hook ----------------
+
+def cmd_init(a) -> dict:
+    cfg = load_config()
+    repo = Path(a.brain).expanduser().resolve()
+    if not (repo / ".brain").is_dir() or not (repo / ".git").exists():
+        raise SystemExit(f"{repo} 不像知识仓库（需要有 .brain/ 和 .git）")
+    cfg["brain_repo"] = str(repo).replace("\\", "/")
+    if a.owner:
+        cfg["owner"] = a.owner
+    cfg["cards_since"] = a.cards_since or cfg.get("cards_since") or today()
+    save_config(cfg)
+    for d in (path_of(cfg, "exports_dir"), RUNS, SB_HOME / "logs"):
+        d.mkdir(parents=True, exist_ok=True)
+    return {"status": "ok", "config": str(SB_HOME / "config.json"), "brain_repo": cfg["brain_repo"],
+            "lake_home": str(path_of(cfg, "lake_home")), "cards_since": cfg["cards_since"]}
+
+
+def cmd_install_hook(a) -> dict:
+    settings = Path.home() / ".claude" / "settings.json"
+    data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    script = str(Path(__file__).resolve().parent / "session_card.py").replace("\\", "/")
+    hooks = data.setdefault("hooks", {})
+    entries = hooks.setdefault("SessionEnd", [])
+    kept = [e for e in entries if not any("session_card.py" in " ".join(h.get("args") or []) + h.get("command", "")
+                                          for h in e.get("hooks") or [])]
+    removed = len(entries) - len(kept)
+    if not a.remove:
+        kept.append({"matcher": "", "hooks": [{"type": "command", "command": sys.executable.replace("\\", "/"),
+                                               "args": [script, "hook"], "timeout": 15}]})
+    hooks["SessionEnd"] = kept
+    if settings.exists():
+        backup = settings.with_name(f"settings.json.bak-second-brain-{now_bj().strftime('%Y%m%d%H%M%S')}")
+        backup.write_text(settings.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp = settings.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, settings)
+    return {"status": "ok", "settings": str(settings), "removed_old": removed, "installed": not a.remove,
+            "command": f"{sys.executable} {script} hook"}
+
+
+# ---------------- prepare ----------------
+
+def _kb(cfg) -> sqlite3.Connection | None:
+    p = path_of(cfg, "feishu_kb_home") / "kb.sqlite"
+    if not p.exists():
+        return None
+    c = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def _feishu_status(cfg) -> dict:
+    home = path_of(cfg, "feishu_kb_home")
+    st = {}
+    try:
+        st = json.loads((home / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"available": False, "reason": f"读不到 {home / 'state.json'}"}
+    out = {"available": True, "sources": {}}
+    for k, v in st.items():
+        if isinstance(v, dict):
+            out["sources"][k] = {"last_ok": v.get("last_ok"), "fail_count": v.get("fail_count", 0),
+                                 "last_error": (v.get("last_error") or "")[:200], "unavailable": v.get("unavailable")}
+    return out
+
+
+def _feishu_section(cfg, date: str, pmap: dict) -> tuple[list[str], dict]:
+    kb = _kb(cfg)
+    if kb is None:
+        return ["（飞书湖不可用）"], {"available": False}
+    lo, hi = day_bounds(date)
+    nxt = (datetime.strptime(date, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d 00:00")
+    out, counts = [], {}
+    try:
+        modes = {r["chat_id"]: r["mode"] for r in kb.execute("SELECT chat_id, mode FROM chats")}
+        rows = kb.execute("SELECT id, container, container_name, author, ts, body FROM items WHERE source='im' AND ts>=? AND ts<? "
+                          "ORDER BY container, ts", (lo, hi)).fetchall()
+        chats: dict[str, list] = {}
+        for r in rows:
+            chats.setdefault(r["container"], []).append(r)
+        counts["im"] = len(rows)
+
+        def rank(cid):
+            return (0 if project_for_chat(cid, pmap) else 1, 2 if modes.get(cid) == "p2p" else 1, -len(chats[cid]))
+        out.append(f"### 消息（{len(rows)} 条，{len(chats)} 个会话）\n")
+        budget = 140000
+        for cid in sorted(chats, key=rank):
+            msgs = chats[cid]
+            proj = project_for_chat(cid, pmap)
+            head = f"#### {msgs[0]['container_name'] or cid}（{modes.get(cid) or 'group'}，{len(msgs)} 条{'，项目 ' + proj if proj else ''}）"
+            block = [head]
+            for m in msgs[-80:]:
+                body = re.sub(r"\s+", " ", m["body"] or "").strip()
+                block.append(f"- {m['ts'][11:]} {m['author'] or '?'}：{clip(body, 300)}  [{m['id']}]")
+            if len(msgs) > 80:
+                block.insert(1, f"（只列最后 80 条，前面 {len(msgs) - 80} 条用 kb.py search --chat 查）")
+            text = "\n".join(block) + "\n"
+            if budget - len(text) < 0:
+                out.append(f"- {msgs[0]['container_name']}：{len(msgs)} 条（篇幅所限未展开，用 kb.py 查）")
+                continue
+            budget -= len(text)
+            out.append(text)
+        docs = kb.execute("SELECT container, MAX(title) title, MAX(kind) kind, MAX(author) author, MAX(origin_updated) upd, MAX(url) url "
+                          "FROM items WHERE source='docs' AND origin_updated>=? AND origin_updated<? GROUP BY container "
+                          "ORDER BY upd DESC LIMIT 60", (lo, hi)).fetchall()
+        counts["docs"] = len(docs)
+        out.append(f"### 当天更新的云文档（{len(docs)} 份）\n")
+        out += [f"- {d['upd'][11:]} {d['title']}（{d['kind']}，{d['author'] or '?'}）[doc:{d['container']}] {d['url']}" for d in docs] or ["- 无"]
+        mins = kb.execute("SELECT container, MAX(title) title, MAX(url) url, MIN(ts) ts FROM items WHERE source='minutes' AND ts>=? AND ts<? "
+                          "GROUP BY container", (lo, hi)).fetchall()
+        counts["minutes"] = len(mins)
+        out.append(f"\n### 妙记（{len(mins)} 场）\n")
+        for m in mins:
+            first = kb.execute("SELECT body FROM items WHERE source='minutes' AND container=? ORDER BY id LIMIT 1", (m["container"],)).fetchone()
+            summary = clip(re.sub(r"\s+", " ", first["body"] if first else ""), 800)
+            out.append(f"- {m['ts']} {m['title']} [minutes:{m['container']}] {m['url']}\n  {summary}")
+        if not mins:
+            out.append("- 无")
+        cal = kb.execute("SELECT id, title, ts, body FROM items WHERE source='calendar' AND ts>=? AND ts<? ORDER BY ts", (lo, nxt)).fetchall()
+        counts["calendar"] = len(cal)
+        out.append("\n### 日程（当天和次日）\n")
+        out += [f"- {c['ts']} {c['title']} [{c['id']}]" for c in cal] or ["- 无"]
+        other = kb.execute("SELECT id, source, title, ts, author FROM items WHERE source IN ('tasks','approvals','mail') AND "
+                           "((ts>=? AND ts<?) OR (updated_at>=? AND updated_at<? AND origin_updated>=?)) ORDER BY ts LIMIT 60",
+                           (lo, hi, lo, hi, lo)).fetchall()
+        counts["tasks_approvals_mail"] = len(other)
+        out.append("\n### 任务、审批、邮件\n")
+        out += [f"- [{o['source']}] {o['ts']} {o['title']}（{o['author'] or ''}）[{o['id']}]" for o in other] or ["- 无"]
+    finally:
+        kb.close()
+    return out, counts
+
+
+def _sessions_section(cfg, date: str) -> tuple[list[str], list[str]]:
+    home = path_of(cfg, "lake_home")
+    if not (home / "lake.sqlite").exists():
+        return ["（Claude 会话湖不可用）"], []
+    conn = lake_db(home, readonly=True)
+    lo, hi = day_bounds(date)
+    out, ids = [], []
+    try:
+        for s in S.sessions_on(conn, date):
+            if s["trigger"] in ("automation",):
+                continue
+            ids.append(s["session_id"])
+            turns = conn.execute("SELECT id, ts, body FROM items WHERE container=? AND origin_updated>=? AND origin_updated<? ORDER BY id",
+                                 (s["session_id"], lo, hi)).fetchall()
+            card = Path(s["card_path"]).name if s["card_path"] else "无"
+            out.append(f"#### {s['title']}\n- 会话：ev:claude/{s['session_id']}（{s['source']}，{s['trigger']}，项目 {s['project']}）"
+                       f"\n- 时间：{s['started']} — {s['ended']}，当天 {len(turns)} 轮；工作目录 {s['cwd']}\n- 会话卡：{card}\n")
+            per = 2500 if len(turns) <= 8 else 1200
+            for t in turns:
+                out.append(f"**{t['id'].split('#')[-1]}** · {t['ts']}\n{clip(t['body'], per)}\n")
+    finally:
+        conn.close()
+    return out, ids
+
+
+def prepare(cfg: dict, date: str) -> dict:
+    repo = brain_repo(cfg)
+    run = RUNS / date
+    run.mkdir(parents=True, exist_ok=True)
+    pmap = load_project_map(repo)
+    cards = sorted(p for p in (repo / "inbox").rglob("*.md") if p.name.lower() != "readme.md")
+    lake_meta = {}
+    if (path_of(cfg, "lake_home") / "lake.sqlite").exists():
+        c = lake_db(path_of(cfg, "lake_home"), readonly=True)
+        lake_meta = {"last_harvest": meta_get(c, "last_harvest"), "last_import": meta_get(c, "last_import")}
+        c.close()
+    feishu_st = _feishu_status(cfg)
+    sess_lines, sess_ids = _sessions_section(cfg, date)
+    fei_lines, fei_counts = _feishu_section(cfg, date, pmap)
+    lines = [f"# 编译输入 · {date}", "",
+             f"生成：{fmt(now_bj())}（北京时间）。这份文件只在本机；里面的原文只供你理解，不能抄进仓库。", "",
+             "## 1. 来源状态", "",
+             f"- 飞书湖：{json.dumps(feishu_st, ensure_ascii=False)}",
+             f"- Claude 会话湖：{json.dumps(lake_meta, ensure_ascii=False)}",
+             "- Granola：这里不预取。你有 Granola 工具（名字里带 search_meetings / get_meetings）就自己查当天的会；没有就记进「缺源」。", "",
+             "## 2. 待并入的投递（inbox）", ""]
+    lines += [f"- {p.relative_to(repo).as_posix()}" for p in cards] or ["- 无"]
+    lines += ["", "## 3. Claude 会话（当天有动静的）", ""] + (sess_lines or ["- 无"])
+    lines += ["", "## 4. 飞书（当天增量）", ""] + fei_lines
+    lines += ["", "## 5. 仓库现状", ""]
+    for p in sorted((repo / "projects").glob("*/card.md")):
+        fm = read_frontmatter(p) or {}
+        lines.append(f"- projects/{p.parent.name}/card.md · as_of {fm.get('as_of', '?')}")
+    nfm = read_frontmatter(repo / "now.md") or {}
+    lines.append(f"- now.md · as_of {nfm.get('as_of', '?')}")
+    jp = repo / "journal" / date[:4] / date[5:7] / f"{date}.md"
+    lines.append(f"- 当天日回顾：{'已存在（在原文件上合并，不要删人写的内容）' if jp.exists() else '还没有'} {jp.relative_to(repo).as_posix()}")
+    digest = run / "digest.md"
+    digest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest = {"date": date, "generated_at": fmt(now_bj()), "digest": str(digest),
+                "cards": [p.relative_to(repo).as_posix() for p in cards], "sessions": sess_ids,
+                "feishu": fei_counts, "feishu_status": feishu_st, "lake": lake_meta}
+    (run / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards),
+            "sessions": len(sess_ids), "feishu": fei_counts}
+
+
+# ---------------- compile ----------------
+
+def _manifest(date: str) -> dict:
+    p = RUNS / date / "manifest.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def compile_prompt(cfg: dict, date: str) -> str:
+    tpl = (SKILL_DIR / "references" / "compile-prompt.md").read_text(encoding="utf-8")
+    tpl = tpl.split("<!-- prompt -->", 1)[-1]
+    repo = brain_repo(cfg)
+    scripts = Path(__file__).resolve().parent
+    py = sys.executable.replace("\\", "/")
+    vals = {"MARK": COMPILE_MARK, "OWNER": cfg.get("owner") or "仓库主人", "DATE": date, "AS_OF": f"{date}T22:00+08:00", "REPO": str(repo).replace("\\", "/"),
+            "DIGEST": str(RUNS / date / "digest.md").replace("\\", "/"),
+            "KB": f"{py} {str(path_of(cfg, 'kb_script')).replace(chr(92), '/')}",
+            "SESSIONS": f"{py} {(scripts / 'sessions.py').as_posix()}",
+            "BRAIN": f"{py} {(scripts / 'brain.py').as_posix()}",
+            "JOURNAL": f"journal/{date[:4]}/{date[5:7]}/{date}.md"}
+    for k, v in vals.items():
+        tpl = tpl.replace("{{" + k + "}}", v)
+    return tpl.strip() + "\n"
+
+
+def claude_ready(cfg) -> tuple[str | None, str]:
+    b = find_claude_bin(cfg)
+    if not b:
+        return None, "找不到 claude CLI"
+    if not C.claude_logged_in(b):
+        return None, "claude CLI 没有登录（桌面版会话的登录不共享给命令行）"
+    return b, ""
+
+
+def compile_run(cfg: dict, date: str, runner: str = "auto") -> dict:
+    if not _manifest(date):
+        prepare(cfg, date)
+    run = RUNS / date
+    runner = runner or cfg.get("compile_runner") or "auto"
+    reason = ""
+    bin_path = None
+    if runner in ("auto", "claude"):
+        bin_path, reason = claude_ready(cfg)
+        if not bin_path and runner == "claude":
+            return {"status": "error", "runner": "claude", "error": reason}
+    if not bin_path:
+        res = mechanical_journal(cfg, date, reason or "配置为只做机械汇总")
+        return {"status": "ok", "runner": "none", "reason": reason, **res}
+    prompt = compile_prompt(cfg, date)
+    (run / "compile-prompt.md").write_text(prompt, encoding="utf-8")
+    repo = brain_repo(cfg)
+    py = sys.executable.replace("\\", "/")
+    tools = ["Read", "Write", "Edit", "Glob", "Grep", f"Bash({py}:*)", "Bash(python:*)", "Bash(py:*)"]
+    tools += list(cfg.get("compile_extra_tools") or [])
+    cmd = [bin_path, "-p", "--output-format", "json", "--permission-mode", "acceptEdits",
+           "--allowedTools", *tools, "--add-dir", str(run), str(path_of(cfg, "feishu_kb_home")), str(path_of(cfg, "lake_home"))]
+    if cfg.get("compile_model"):
+        cmd += ["--model", cfg["compile_model"]]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           cwd=repo, env=clean_child_env(), timeout=int(cfg.get("compile_timeout_min") or 40) * 60)
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "runner": "claude", "error": "claude -p 超时"}
+    (run / "compile-output.json").write_text(r.stdout or "", encoding="utf-8")
+    if r.stderr:
+        (run / "compile-stderr.txt").write_text(r.stderr, encoding="utf-8")
+    try:
+        out = json.loads(r.stdout or "{}")
+    except ValueError:
+        out = {}
+    result = out.get("result") or ""
+    (run / "compile-result.md").write_text(result, encoding="utf-8")
+    ok = r.returncode == 0 and not out.get("is_error")
+    return {"status": "ok" if ok else "error", "runner": "claude", "took_s": round(time.time() - t0),
+            "cost_usd": out.get("total_cost_usd"), "summary": clip(result, 600),
+            **({} if ok else {"error": clip((r.stderr or result or "无输出").strip(), 600)})}
+
+
+def _append_refs(repo: Path, refs: list[dict]) -> int:
+    f = repo / "evidence" / "refs.jsonl"
+    have = set()
+    if f.exists():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            try:
+                have.add(json.loads(line).get("ev"))
+            except ValueError:
+                pass
+    new = [r for r in refs if r["ev"] not in have]
+    if new:
+        text = f.read_text(encoding="utf-8") if f.exists() else ""
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in new)
+        f.write_text(text, encoding="utf-8")
+    return len(new)
+
+
+def mechanical_journal(cfg: dict, date: str, reason: str) -> dict:
+    """LLM 编译跑不了时的兜底：只汇总事实，不下结论、不改 now.md 和项目卡。"""
+    repo = brain_repo(cfg)
+    aliases = load_aliases(repo)
+    man = _manifest(date)
+    home = path_of(cfg, "lake_home")
+    lo, hi = day_bounds(date)
+    lines, refs = [], []
+    if (home / "lake.sqlite").exists():
+        conn = lake_db(home, readonly=True)
+        for sid in man.get("sessions", []):
+            s = conn.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            if not s or s["trigger"] in ("automation",):
+                continue
+            n = conn.execute("SELECT COUNT(*) FROM items WHERE container=? AND origin_updated>=? AND origin_updated<?", (sid, lo, hi)).fetchone()[0]
+            title = sanitize_for_brain(s["title"] or "（无标题）", aliases).replace("\n", " ")
+            kind = {"scheduled": "定时任务", "child": "子会话", "human": "会话"}.get(s["trigger"], "会话")
+            lines.append(f"- 【事实】{s['source']} {kind}「{clip(title, 60)}」当天 {n} 轮 ← ev:claude/{sid}")
+            refs.append({"ev": f"ev:claude/{sid}", "source": "claude", "kind": "session", "container": s["source"],
+                         "ts": s["started"], "author": cfg["owner"], "url": s["url"] or "",
+                         "note": clip(f"Claude 会话：{title}", 80), "visibility": "private"})
+        conn.close()
+    fei = []
+    kb = _kb(cfg)
+    if kb is not None:
+        rows = kb.execute("SELECT container, MAX(container_name) name, COUNT(*) n, MAX(id) last_id, MAX(ts) last_ts, MAX(url) url "
+                          "FROM items WHERE source='im' AND ts>=? AND ts<? GROUP BY container ORDER BY n DESC LIMIT 15", (lo, hi)).fetchall()
+        for r in rows:
+            name = sanitize_for_brain(r["name"] or r["container"], aliases)
+            last = kb.execute("SELECT id FROM items WHERE source='im' AND container=? AND ts>=? AND ts<? ORDER BY ts DESC, id DESC LIMIT 1",
+                              (r["container"], lo, hi)).fetchone()
+            mid = (last["id"] if last else r["last_id"]).split(":", 1)[-1]
+            fei.append(f"- 【事实】「{name}」{r['n']} 条消息 ← ev:feishu/im/{mid}")
+            refs.append({"ev": f"ev:feishu/im/{mid}", "source": "feishu", "kind": "im", "container": name, "ts": r["last_ts"],
+                         "author": "", "url": r["url"] or "", "note": f"{date} 该会话当天最后一条消息（机械汇总）", "visibility": "private"})
+        kb.close()
+    stamp = fmt(now_bj())
+    section = [f"## 自动汇总（{stamp}，未经 LLM 编译）", "",
+               f"> LLM 编译没有运行：{reason}。下面只是机械汇总，没有结论，now.md 和项目卡没有更新。"
+               f"补跑：`brain.py compile --date {date} --runner claude`，或在桌面端会话里按 references/compile-prompt.md 编译。", "",
+               "### Claude 会话", ""] + (lines or ["- 无"]) + ["", "### 飞书消息（按会话）", ""] + (fei or ["- 无"])
+    section += ["", "### 待并入的会话卡", ""] + ([f"- {c}" for c in man.get("cards", [])] or ["- 无"])
+    section += ["", "### 缺源", "", f"- LLM 编译：{reason}", "- Granola：无人值守运行时读不到 Granola（只在桌面端会话里有连接器）"]
+    jp = repo / "journal" / date[:4] / date[5:7] / f"{date}.md"
+    jp.parent.mkdir(parents=True, exist_ok=True)
+    if jp.exists():
+        text = jp.read_text(encoding="utf-8")
+        text = re.sub(r"\n## 自动汇总（[^\n]*未经 LLM 编译）[\s\S]*?(?=\n## (?!#)|\Z)", "\n", text).rstrip() + "\n\n"
+        jp.write_text(text + "\n".join(section) + "\n", encoding="utf-8")
+    else:
+        fm = ["---", f"id: journal-{date}", "type: journal", "visibility: private", f"as_of: {iso_min(now_bj())}", "---", "",
+              f"# {date} 日回顾", ""]
+        jp.write_text("\n".join(fm + section) + "\n", encoding="utf-8")
+    added = _append_refs(repo, refs)
+    return {"journal": jp.relative_to(repo).as_posix(), "refs_added": added, "sessions": len(lines), "chats": len(fei)}
+
+
+# ---------------- validate ----------------
+
+def read_frontmatter(p: Path) -> dict | None:
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.match(r"^---\s*\n([\s\S]*?)\n---\s*(\n|$)", text)
+    if not m:
+        return None
+    try:
+        v = yaml_load(m.group(1))
+        return v if isinstance(v, dict) else None
+    except Exception:
+        return None
+
+
+def _deny_patterns(repo: Path) -> list[tuple[str, re.Pattern]]:
+    pats = [(f"内置规则 {i + 1}", p) for i, p in enumerate(SECRET_PATTERNS)]
+    pats += [("键值形式的密钥", SECRET_KV), ("中文密码", SECRET_ZH), ("手机号", PHONE), ("证件号", IDCARD)]
+    for i, raw in enumerate((yaml_file(repo / ".brain" / "redact.yml") or {}).get("deny_patterns") or []):
+        try:
+            pats.append((f"redact.yml 第 {i + 1} 条", re.compile(str(raw))))
+        except re.error:
+            pass
+    return pats
+
+
+def changed_files(repo: Path) -> list[Path]:
+    r = git(repo, "status", "--porcelain", "-uall", "-z")
+    out = []
+    parts = r.stdout.split("\0")
+    i = 0
+    while i < len(parts):
+        e = parts[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        code, path = e[:2], e[3:]
+        if code[0] in "RC":
+            i += 1  # 重命名的旧路径
+        if "D" in code:
+            continue
+        out.append(repo / path)
+    return out
+
+
+def _resolve_ev(cfg: dict, ev: str, kb, lake) -> str | None:
+    """新登记的引用能不能在本机湖里找到；找不到返回原因。"""
+    m = re.match(r"ev:([^/]+)/(.+)$", ev)
+    src, rest = m.group(1), m.group(2)
+    if src == "feishu" and kb is not None:
+        kind, ident = rest.split("/", 1)
+        ident = ident.split("@")[0].split("#")[0]
+        if kind == "im":
+            ok = kb.execute("SELECT 1 FROM items WHERE id=?", (f"im:{ident}",)).fetchone()
+        elif kind == "doc":
+            ok = kb.execute("SELECT 1 FROM docs WHERE token=?", (ident,)).fetchone() or \
+                kb.execute("SELECT 1 FROM items WHERE source='docs' AND container=? LIMIT 1", (ident,)).fetchone()
+        elif kind == "minutes":
+            ok = kb.execute("SELECT 1 FROM items WHERE source='minutes' AND container=? LIMIT 1", (ident,)).fetchone()
+        elif kind == "calendar":
+            ok = kb.execute("SELECT 1 FROM items WHERE id=? OR id=?", (ident, f"cal:{ident}")).fetchone()
+        else:
+            ok = True
+        return None if ok else f"飞书湖里找不到 {ev}"
+    if src == "claude" and lake is not None:
+        sid = rest.split("/")[0]
+        ok = lake.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        return None if ok else f"Claude 会话湖里找不到 {ev}"
+    if src == "local":
+        p = Path(os.path.expanduser(rest.split("@")[0]))
+        if not p.is_absolute():
+            p = Path.home() / p
+        return None if p.exists() else f"本机找不到文件 {rest}"
+    return None
+
+
+def _exempt(rel: str) -> bool:
+    """不要求 frontmatter、不查引用的文件：入口契约、README、模板、规则目录。"""
+    name = rel.rsplit("/", 1)[-1].lower()
+    return name in ("readme.md", "agents.md", "claude.md") or rel.startswith(".brain/") or rel.startswith("projects/_template/")
+
+
+def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None) -> dict:
+    repo = brain_repo(cfg)
+    aliases = load_aliases(repo)
+    deny = _deny_patterns(repo)
+    errors, warnings = [], []
+    all_md = [p for p in repo.rglob("*.md") if ".git" not in p.parts and ".brain" not in p.parts]
+    if paths:
+        targets = [repo / p for p in paths]
+    elif all_files:
+        targets = all_md + [repo / "evidence" / "refs.jsonl"]
+    else:
+        targets = changed_files(repo)
+    targets = [p for p in targets if p.exists() and ".git" not in p.parts and not (".brain" in p.parts and "local" in p.parts)]
+    refs_file = repo / "evidence" / "refs.jsonl"
+    registered = {}
+    if refs_file.exists():
+        for n, line in enumerate(refs_file.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                errors.append(f"evidence/refs.jsonl:{n} 不是合法 JSON")
+                continue
+            if not r.get("ev") or not EV_FORMAT.match(r["ev"]):
+                errors.append(f"evidence/refs.jsonl:{n} ev 字段格式不对：{r.get('ev')}")
+                continue
+            missing = [k for k in ("source", "kind", "note", "visibility") if k not in r]
+            if missing:
+                errors.append(f"evidence/refs.jsonl:{n} 缺字段 {missing}")
+            registered.setdefault(r["ev"], n)
+    # id 全库唯一
+    ids: dict[str, str] = {}
+    for p in all_md:
+        if _exempt(p.relative_to(repo).as_posix()):
+            continue
+        fm = read_frontmatter(p) or {}
+        if fm.get("id"):
+            rel = p.relative_to(repo).as_posix()
+            if fm["id"] in ids:
+                errors.append(f"{rel}：id {fm['id']} 和 {ids[fm['id']]} 重复")
+            ids[fm["id"]] = rel
+    for p in targets:
+        rel = p.relative_to(repo).as_posix()
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        is_inbox = rel.startswith("inbox/")
+        if p.suffix == ".md" and not _exempt(rel):
+            fm = read_frontmatter(p)
+            if fm is None:
+                errors.append(f"{rel}：缺 frontmatter")
+            else:
+                need = ["id", "type", "visibility", "as_of"]
+                if fm.get("type") == "session-card":
+                    need += ["agent", "session", "time", "project"]
+                for k in need:
+                    if not fm.get(k):
+                        errors.append(f"{rel}：frontmatter 缺 {k}")
+                if fm.get("type") and fm["type"] not in TYPES:
+                    errors.append(f"{rel}：type {fm['type']} 不在 schema 里")
+                vis = str(fm.get("visibility") or "")
+                if vis and not re.fullmatch(r"private|team|project:[a-z0-9\-]+", vis):
+                    errors.append(f"{rel}：visibility {vis} 不合法")
+                if fm.get("as_of") and not parse_ts(str(fm["as_of"]).replace("T", " ")[:16]) and not parse_ts(str(fm["as_of"])):
+                    errors.append(f"{rel}：as_of {fm['as_of']} 解析不了")
+                if vis != "private" and (rel == "now.md" or rel.startswith("journal/") or rel == "me/people.md"):
+                    errors.append(f"{rel}：这个文件只能是 private")
+            if text.count("<!-- private -->") != text.count("<!-- /private -->"):
+                errors.append(f"{rel}：<!-- private --> 和 <!-- /private --> 不成对")
+            for ev in sorted(set(x.rstrip(".,") for x in EV_RE.findall(text))):
+                if not EV_FORMAT.match(ev):
+                    errors.append(f"{rel}：引用格式不对 {ev}")
+                elif not is_inbox and ev not in registered:
+                    errors.append(f"{rel}：引用 {ev} 没有登记到 evidence/refs.jsonl")
+        for n, line in enumerate(text.splitlines(), 1):
+            for name, pat in deny:
+                if pat.search(line) and MASK not in line:
+                    errors.append(f"{rel}:{n} 命中密钥/敏感规则（{name}），内容不在报告里重复")
+                    break
+        for real in find_real_names(text, aliases):
+            line_no = next((i for i, l in enumerate(text.splitlines(), 1) if real in l), 0)
+            errors.append(f"{rel}:{line_no} 出现客户或人员真名（对照 .brain/local/aliases.yml 换成代号）")
+    # 新登记的引用要能在本机湖里解析
+    new_refs = []
+    if refs_file.exists():
+        head = git(repo, "show", "HEAD:evidence/refs.jsonl", check=False).stdout
+        old = {json.loads(l).get("ev") for l in head.splitlines() if l.strip().startswith("{")}
+        new_refs = [ev for ev in registered if ev not in old]
+    kb = _kb(cfg)
+    lake = lake_db(path_of(cfg, "lake_home"), readonly=True) if (path_of(cfg, "lake_home") / "lake.sqlite").exists() else None
+    try:
+        for ev in new_refs:
+            why = _resolve_ev(cfg, ev, kb, lake)
+            if why:
+                errors.append(f"evidence/refs.jsonl:{registered[ev]} {why}")
+            elif ev.startswith("ev:granola/"):
+                warnings.append(f"{ev}：Granola 引用离线核验不了，只查了格式")
+    finally:
+        if kb is not None:
+            kb.close()
+        if lake is not None:
+            lake.close()
+    return {"ok": not errors, "checked": len(targets), "new_refs": len(new_refs), "errors": errors, "warnings": warnings}
+
+
+# ---------------- commit ----------------
+
+def commit(cfg: dict, date: str, push: bool = True, runner: str = "") -> dict:
+    repo = brain_repo(cfg)
+    man = _manifest(date)
+    removed = []
+    for rel in man.get("cards", []):
+        p = repo / rel
+        if p.exists():
+            p.unlink()
+            removed.append(p)
+    C.mark_compiled(cfg, removed)
+    git(repo, "add", "-A")
+    staged = git(repo, "diff", "--cached", "--name-only").stdout.split()
+    if not staged:
+        mark_compiled_date(date, {"commit": None, "runner": runner, "note": "没有改动"})
+        return {"status": "ok", "committed": False, "reason": "没有改动"}
+    msg = f"compile: {date} 日回顾\n\n" + f"改动 {len(staged)} 个文件：" + "、".join(staged[:12]) + \
+          ("…" if len(staged) > 12 else "") + f"\n并入会话卡 {len(removed)} 张。runner={runner or '?'}\n\nCompiled-By: second-brain\n"
+    git(repo, "commit", "-q", "-F", "-", input_text=msg)
+    sha = git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    out = {"status": "ok", "committed": True, "commit": sha, "files": len(staged), "cards_merged": len(removed)}
+    if push and cfg.get("push", True):
+        branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        git(repo, "fetch", "-q", "origin", check=False)
+        behind = git(repo, "rev-list", "--count", f"HEAD..origin/{branch}", check=False).stdout.strip()
+        if behind and behind != "0":
+            r = git(repo, "rebase", f"origin/{branch}", check=False)
+            if r.returncode != 0:
+                git(repo, "rebase", "--abort", check=False)
+                out.update(status="error", pushed=False, error="远端有新提交且自动 rebase 冲突，提交留在本地")
+                return out
+        git(repo, "push", "-q", "origin", f"HEAD:{branch}")
+        out.update(pushed=True, branch=branch)
+    mark_compiled_date(date, {"commit": sha, "runner": runner, "pushed": out.get("pushed", False)})
+    return out
+
+
+# ---------------- daily ----------------
+
+def notify(title: str, msg: str) -> None:
+    if os.name != "nt":
+        return
+    ps = ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null;"
+          "$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+          "$x=$t.GetElementsByTagName('text');$x.Item(0).AppendChild($t.CreateTextNode($env:SB_T))|Out-Null;"
+          "$x.Item(1).AppendChild($t.CreateTextNode($env:SB_M))|Out-Null;"
+          "$a='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';"
+          "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($a).Show([Windows.UI.Notifications.ToastNotification]::new($t))")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=20, capture_output=True,
+                       env={**os.environ, "SB_T": title, "SB_M": msg[:200]})
+    except Exception:
+        pass
+
+
+def load_status() -> dict:
+    try:
+        return json.loads(STATUS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_status(**kw) -> None:
+    st = load_status()
+    st.update(kw)
+    STATUS.parent.mkdir(parents=True, exist_ok=True)
+    STATUS.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def mark_compiled_date(date: str, info: dict) -> None:
+    st = load_status()
+    done = st.get("compiled") or {}
+    done[date] = {"at": fmt(now_bj()), **info}
+    save_status(compiled=dict(sorted(done.items())[-60:]))
+
+
+def pick_dates(explicit: str | None) -> list[str]:
+    """没指定日期时：21:45（北京时间）以后编今天，之前编昨天；再补上最近 3 天里漏掉的（电脑关机、睡眠错过 22:00）。"""
+    if explicit:
+        return [explicit]
+    now = now_bj()
+    target = now.date() if (now.hour, now.minute) >= (21, 45) else (now - timedelta(days=1)).date()
+    # 只有在当天 21:45 以后编过才算编完；白天手动编的那次，晚上还会再编一遍把后半天并进去
+    done = {d for d, info in (load_status().get("compiled") or {}).items() if (info.get("at") or "") >= f"{d} 21:45"}
+    cands = [(target - timedelta(days=k)).isoformat() for k in (2, 1, 0)]
+    return [d for d in cands if d not in done and d >= (load_config().get("cards_since") or d)]
+
+
+def daily(cfg: dict, date: str | None, runner: str = "", push: bool = True) -> dict:
+    dates = pick_dates(date)
+    if not dates:
+        log_line(LOGF, "SKIP 最近几天都已编译过（或早于 cards_since），没有要做的")
+        save_status(last_check=fmt(now_bj()))
+        return {"ok": True, "dates": [], "note": "最近几天都已编译过，没有要做的"}
+    out = {"ok": True, "dates": dates, "runs": []}
+    for i, d in enumerate(dates):
+        rep = daily_one(cfg, d, runner, push, harvest=(i == 0))
+        out["runs"].append(rep)
+        if not rep.get("ok"):
+            out["ok"] = False
+            break
+    return out
+
+
+def daily_one(cfg: dict, date: str, runner: str = "", push: bool = True, harvest: bool = True) -> dict:
+    report = {"date": date, "started": fmt(now_bj()), "steps": {}}
+    step = "lock"
+    try:
+        with FileLock(SB_HOME / "daily.lock", stale=3 * 3600):
+            if harvest:
+                step = "harvest"
+                report["steps"]["harvest"] = {k: v for k, v in S.harvest(cfg).items() if k != "errors"}
+                step = "import-export"
+                report["steps"]["import_export"] = S.import_dropped_exports(cfg)
+                step = "cards"
+                sw = C.sweep(cfg)
+                report["steps"]["cards"] = {"written": len(sw["written"]), "skipped": len(sw["skipped"])}
+            step = "prepare"
+            report["steps"]["prepare"] = prepare(cfg, date)
+            step = "compile"
+            comp = compile_run(cfg, date, runner or cfg.get("compile_runner") or "auto")
+            report["steps"]["compile"] = comp
+            if comp.get("status") != "ok":
+                raise RuntimeError(f"编译失败：{comp.get('error')}")
+            step = "validate"
+            v = validate(cfg)
+            report["steps"]["validate"] = {k: v[k] for k in ("ok", "checked", "new_refs")} | {"errors": v["errors"][:30]}
+            (RUNS / date / "validate.json").write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
+            if not v["ok"]:
+                raise RuntimeError(f"校验没过（{len(v['errors'])} 处），没有提交；详情 {RUNS / date / 'validate.json'}")
+            step = "commit"
+            report["steps"]["commit"] = commit(cfg, date, push=push, runner=comp.get("runner", ""))
+            if report["steps"]["commit"].get("status") != "ok":
+                raise RuntimeError(report["steps"]["commit"].get("error"))
+            report["ok"] = True
+    except SystemExit as e:
+        report.update(ok=False, failed_step=step, error=str(e))
+    except Exception as e:
+        report.update(ok=False, failed_step=step, error=f"{type(e).__name__}: {e}")
+        log_line(LOGF, "TRACE " + traceback.format_exc().replace("\n", " | ")[-1500:])
+    report["finished"] = fmt(now_bj())
+    save_status(last_daily=report)
+    log_line(LOGF, ("OK " if report.get("ok") else "FAIL ") + json.dumps(
+        {k: report.get(k) for k in ("date", "failed_step", "error")} |
+        {"runner": report["steps"].get("compile", {}).get("runner"), "commit": report["steps"].get("commit", {}).get("commit")},
+        ensure_ascii=False))
+    if not report.get("ok"):
+        notify("第二大脑每日编译失败", f"{report.get('failed_step')}：{report.get('error')} 让 Claude 看 ~/.second-brain/logs/daily.log")
+    elif report["steps"].get("compile", {}).get("runner") == "none":
+        notify("第二大脑：只做了机械汇总", "claude CLI 没登录，今天的日回顾没经过 LLM 编译。让 Claude 帮你登录 claude CLI。")
+    return report
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="second-brain 每日编译")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("init")
+    i.add_argument("--brain", required=True)
+    i.add_argument("--owner")
+    i.add_argument("--cards-since")
+    h = sub.add_parser("install-hook")
+    h.add_argument("--remove", action="store_true")
+    for name in ("prepare", "compile", "commit", "daily"):
+        p = sub.add_parser(name)
+        p.add_argument("--date", default=None)
+        if name in ("compile", "daily"):
+            p.add_argument("--runner", choices=["auto", "claude", "none"], default=None)
+        if name in ("commit", "daily"):
+            p.add_argument("--no-push", action="store_true")
+    v = sub.add_parser("validate")
+    v.add_argument("--all", action="store_true")
+    v.add_argument("--paths", nargs="*")
+    sub.add_parser("prompt").add_argument("--date", default=None)
+    sub.add_parser("status")
+    a = ap.parse_args(argv)
+    if a.cmd == "init":
+        emit(cmd_init(a))
+        return 0
+    if a.cmd == "install-hook":
+        emit(cmd_install_hook(a))
+        return 0
+    cfg = load_config()
+    date = getattr(a, "date", None) or today()
+    if a.cmd == "prepare":
+        emit(prepare(cfg, date))
+    elif a.cmd == "compile":
+        res = compile_run(cfg, date, a.runner or cfg.get("compile_runner") or "auto")
+        emit(res)
+        return 0 if res.get("status") == "ok" else 1
+    elif a.cmd == "prompt":
+        sys.stdout.reconfigure(encoding="utf-8")
+        print(compile_prompt(cfg, date))
+    elif a.cmd == "validate":
+        res = validate(cfg, a.all, a.paths)
+        emit(res)
+        return 0 if res["ok"] else 1
+    elif a.cmd == "commit":
+        res = commit(cfg, date, push=not a.no_push, runner="manual")
+        emit(res)
+        return 0 if res.get("status") == "ok" else 1
+    elif a.cmd == "daily":
+        res = daily(cfg, a.date, a.runner or "", push=not a.no_push)
+        emit(res)
+        return 0 if res.get("ok") else 1
+    else:
+        emit(json.loads(STATUS.read_text(encoding="utf-8")) if STATUS.exists() else {"status": "never-run"})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

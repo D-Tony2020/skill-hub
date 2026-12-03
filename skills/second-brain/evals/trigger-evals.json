@@ -1,0 +1,42 @@
+[
+  {
+    "query": "编译一下今天的第二大脑",
+    "should_trigger": true
+  },
+  {
+    "query": "补跑 12-02 的日回顾",
+    "should_trigger": true
+  },
+  {
+    "query": "给这个会话写张会话卡",
+    "should_trigger": true
+  },
+  {
+    "query": "解析一下我导出的 Claude 数据包",
+    "should_trigger": true
+  },
+  {
+    "query": "我上周在 Claude Code 里讨论过排产求解器吗",
+    "should_trigger": true
+  },
+  {
+    "query": "第二大脑的每日任务昨晚怎么没跑",
+    "should_trigger": true
+  },
+  {
+    "query": "群里谁说过要延期交付",
+    "should_trigger": false
+  },
+  {
+    "query": "把第二大脑发布给 FDE 团队",
+    "should_trigger": false
+  },
+  {
+    "query": "帮我画一张架构图",
+    "should_trigger": false
+  },
+  {
+    "query": "同步到飞书云文档",
+    "should_trigger": false
+  }
+]

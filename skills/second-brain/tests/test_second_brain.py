@@ -2,8 +2,10 @@
 
 全部用临时目录和合成数据，不碰本机真实的 ~/.claude、原始湖和知识仓库。
 """
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ import zipfile
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="sb-test-"))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 os.environ.update({
     "SECOND_BRAIN_HOME": str(TMP / "home"),
     "AGENT_SESSIONS_HOME": str(TMP / "lake"),

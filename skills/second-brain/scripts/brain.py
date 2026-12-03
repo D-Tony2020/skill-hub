@@ -285,7 +285,9 @@ def compile_prompt(cfg: dict, date: str) -> str:
     repo = brain_repo(cfg)
     scripts = Path(__file__).resolve().parent
     py = sys.executable.replace("\\", "/")
-    vals = {"MARK": COMPILE_MARK, "OWNER": cfg.get("owner") or "仓库主人", "DATE": date, "AS_OF": f"{date}T22:00+08:00", "REPO": str(repo).replace("\\", "/"),
+    # 截至时点写编译输入的实际截止：当天就是现在，补编往日就是那天结束
+    as_of = iso_min(now_bj()) if date == today() else f"{date}T23:59+08:00"
+    vals = {"MARK": COMPILE_MARK, "OWNER": cfg.get("owner") or "仓库主人", "DATE": date, "AS_OF": as_of, "REPO": str(repo).replace("\\", "/"),
             "DIGEST": str(RUNS / date / "digest.md").replace("\\", "/"),
             "KB": f"{py} {str(path_of(cfg, 'kb_script')).replace(chr(92), '/')}",
             "SESSIONS": f"{py} {(scripts / 'sessions.py').as_posix()}",

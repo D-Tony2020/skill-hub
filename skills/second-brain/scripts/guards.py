@@ -65,6 +65,8 @@ def marker_problems(line: str) -> list[str]:
             out.append(f"【{tok}】：只能写成【建议·Agent】")
         elif head == "未知" and sep and tail != "冲突":
             out.append(f"【{tok}】：只能写【未知】或【未知·冲突】")
+        elif head == "决策":
+            out.append(f"【{tok}】：决策写进日回顾「决策」小节或 decisions.md，标【事实】并挂依据（例如【事实】Dean 定：……）")
         elif head in LOOKALIKE:
             out.append(f"【{tok}】：不是规定的标记，用【事实】【陈述·谁】【判断】【建议·Agent】【未知】之一")
     return out
@@ -155,7 +157,7 @@ def normalize_numbers(text: str) -> str:
 
 DATE_FULL = re.compile(r"(?<!\d)(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?")
 DATE_MD = re.compile(r"(?<![\d.\-/])(\d{1,2})-(\d{1,2})(?![\d\-])")
-DATE_CN = re.compile(r"(?<!\d)(\d{1,2})月(\d{1,2})[日号]")
+DATE_CN = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 DATE_SLASH = re.compile(r"(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])")
 DATE_DOT = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})(?![\d.])")
 YEAR_MONTH = re.compile(r"(?<!\d)20\d{2}[-/.年]\d{1,2}(?![\d\-/.])月?")

@@ -1248,7 +1248,7 @@ VERDICTS = ("对", "漏", "错", "不必收")
 
 def probe_sample(cfg: dict, date: str, n: int = 8) -> dict:
     """从当天原料里按规则抽 n 条（不看知识仓库写了什么，避免只挑自己编过的出题）：
-    项目群和带日期、决定、上线等信号的消息优先，妙记必选，再补几个当天的 Claude 会话；同一个会话最多 2 条。"""
+    项目群和带日期、决定、上线等信号的消息优先，妙记必选，Claude 会话合起来最多 3 个；同一个群最多 2 条；卡片和自动回复不抽。"""
     repo = brain_repo(cfg)
     pmap = load_project_map(repo)
     lo, hi = day_bounds(date)
@@ -1258,7 +1258,8 @@ def probe_sample(cfg: dict, date: str, n: int = 8) -> dict:
         try:
             for r in kb.execute("SELECT id, container, container_name, author, ts, body FROM items WHERE source='im' AND ts>=? AND ts<?", (lo, hi)):
                 body = re.sub(r"\s+", " ", r["body"] or "").strip()
-                if len(body) < 6:
+                # 卡片、图片、文件这类（[interactive]、[image]…）和机器人的自动回复不出题
+                if len(body) < 6 or body.startswith("[") or "自动回复" in body:
                     continue
                 score = (2 if project_for_chat(r["container"], pmap) else 0) + (2 if PROBE_SIGNAL.search(body) else 0) + (1 if len(body) >= 40 else 0)
                 if score >= 2:
@@ -1279,14 +1280,14 @@ def probe_sample(cfg: dict, date: str, n: int = 8) -> dict:
                 if ss["trigger"] != "human":
                     continue
                 cands.append({"ev": f"ev:claude/{ss['session_id']}", "kind": "claude", "where": ss["project"] or "", "author": "",
-                              "ts": ss["started"], "snippet": clip(ss["title"] or "", 120), "score": 3, "group": ss["session_id"]})
+                              "ts": ss["started"], "snippet": clip(ss["title"] or "", 120), "score": 3, "group": "claude"})
         finally:
             conn.close()
     import hashlib
     cands.sort(key=lambda c: (-c["score"], hashlib.sha1(f"{date}{c['ev']}".encode()).hexdigest()))
     picked, per = [], {}
     for c in cands:
-        if per.get(c["group"], 0) >= 2:
+        if per.get(c["group"], 0) >= (3 if c["group"] == "claude" else 2):   # Claude 会话合起来最多 3 个，同一个群最多 2 条
             continue
         per[c["group"]] = per.get(c["group"], 0) + 1
         picked.append({k: v for k, v in c.items() if k not in ("score", "group")})
@@ -1308,7 +1309,8 @@ def probe_record(cfg: dict, date: str, file: str) -> dict:
     deny = _deny_patterns(brain_repo(cfg))
     errs, norm = [], []
     for i, it in enumerate(items, 1):
-        miss = [k for k in ("ev", "question", "expected", "answer", "verdict") if not str((it or {}).get(k) or "").strip()]
+        need = ("ev", "verdict") if (it or {}).get("verdict") == "不必收" else ("ev", "question", "expected", "answer", "verdict")
+        miss = [k for k in need if not str((it or {}).get(k) or "").strip()]
         if miss:
             errs.append(f"第 {i} 题缺 {'、'.join(miss)}")
             continue

@@ -705,8 +705,8 @@ import guards as G  # noqa: E402
 
 class TestGuards(unittest.TestCase):
     def test_markers(self):
-        bad = G.marker_problems("【判断·Agent】x【陈述】y【事实·Dean】【建议·Dean】【未知·待查】【推断】")
-        self.assertEqual(len(bad), 6)
+        bad = G.marker_problems("【判断·Agent】x【陈述】y【事实·Dean】【建议·Dean】【未知·待查】【推断】【决策·Dean】")
+        self.assertEqual(len(bad), 7)
         self.assertEqual(G.marker_problems("【事实】a【陈述·张三 12-01】b【判断】c【建议·Agent】d【未知】e【未知·冲突】f【待 Dean 补】"), [])
 
     def test_levels(self):
@@ -724,6 +724,8 @@ class TestGuards(unittest.TestCase):
         self.assertEqual(len(errs), 2)
         self.assertIn("12-01", errs[0])
         self.assertIn("85", errs[1])
+        # 原文"9 月 17 日"带空格也认得
+        self.assertEqual(G.anchor_problems("- 【陈述·张三】9-17 现场交流 ← ev:x", [G.Source([("周报：9 月 17 日 现场交流", None)])]), ([], []))
         # 时刻、序数、路径、提交号、列表编号不算锚点
         self.assertFalse(any(G.anchors("1. 20:22 上云第 1 步，见 skills/a/b.py 和 4d885ab").values()))
         # 两位以上的普通数字对不上只给警告

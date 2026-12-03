@@ -11,7 +11,8 @@
     （链接取自 evidence/refs.jsonl），Granola / Claude 会话 / 本机文件这类别人打不开的换成"〔内部依据〕"。
   - 生成：读者版 AGENTS.md、README.md、MANIFEST.json；给了 --aliases 时再生成 entities/代号对照.md（只含客户）。
   - 检查：输出里有密钥、手机号、证件号或残留的私有标记就拒绝（退出码 1，不写任何文件）。
-  - 内容和派生仓库现有的一样（不算 MANIFEST.json）就什么都不写，返回 changed=false。
+  - 内容和派生仓库现有的一样（不算 MANIFEST.json）就什么都不写，返回 changed=false；有变化时，内容没变的文件原样保留
+    （published 时间戳也不动），返回的 changed_files 只列真正改了的文件。
 审核关卡是派生仓库里的 PR：发布内容先推到一个分支，Dean 合并才算发布。
 """
 from __future__ import annotations
@@ -245,10 +246,18 @@ def publish(brain: Path, out: Path, audience: str, aliases: Path | None, source_
     if report["leaks"]:
         res.update(status="error", error="有文件没通过泄漏检查，整次发布取消，什么都没写")
         return res
-    changed = _comparable(files) != _comparable(existing(out))
+    cur = existing(out)
+    new_cmp, cur_cmp = _comparable(files), _comparable(cur)
+    changed = new_cmp != cur_cmp
     res["changed"] = changed
+    res["changed_files"] = sorted([rel for rel in new_cmp if cur_cmp.get(rel) != new_cmp[rel]] +
+                                  [f"{rel}（删除）" for rel in cur_cmp if rel not in new_cmp])
     if check or not changed:
         return res
+    # 内容没变的文件原样保留（连同旧的 published 时间戳），PR 里只出现真正改了的文件
+    for rel in files:
+        if rel != "MANIFEST.json" and rel in cur and cur_cmp.get(rel) == new_cmp.get(rel):
+            files[rel] = cur[rel]
     out.mkdir(parents=True, exist_ok=True)
     for p in list(out.iterdir()):
         if p.name in KEEP_IN_OUT:

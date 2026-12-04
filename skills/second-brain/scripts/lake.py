@@ -25,6 +25,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sbcommon import (ITEM_FIELDS, ITEMS_FTS, ITEMS_TABLE, KB_EXTRA, SB_HOME, SESSIONS_TABLES, FileLock, fmt, log_line,
@@ -409,6 +410,55 @@ def overlay_push(repo: Path, writes: dict[str, bytes | Path], deletes: dict[str,
         if not fetched:   # 连远端都拉不到（离线、没权限），重试也没用
             break
     return {"status": "error", "error": last or "推送失败"}
+
+
+# ---------------- 触发飞书同步 ----------------
+
+SYNC_TRIGGER = "triggers/feishu-sync.txt"   # brain-lake 的 feishu-sync workflow 在这个文件被推送时运行
+SYNC_SUBJECT = r"^feishu-sync: 20[0-9][0-9]-"   # workflow 每次同步完的提交说明
+
+
+def _last_ct(repo: Path, branch: str, grep: str | None = None, path: str | None = None) -> int | None:
+    args = ["log", "-1", "--format=%ct", remote_ref(branch)]
+    if grep:
+        args += ["-E", f"--grep={grep}"]
+    if path:
+        args += ["--", path]
+    out = _out(_git(repo, *args, check=False))
+    return int(out) if out.isdigit() else None
+
+
+def trigger_sync(repo: Path, branch: str = "main", wait: int = 300, fresh: int = 600, poll: float = 15) -> dict:
+    """让 brain-lake 的 feishu-sync 先跑一遍再编译（GitHub 的定时触发在这个仓库上不可靠）：
+    最近 fresh 秒内已经同步过就直接返回；否则推一次触发文件（fresh 秒内已有未完成的触发就不再推），
+    最多等 wait 秒，直到出现触发之后的同步提交。返回 status：fresh / synced / timeout / error。"""
+    import time
+    repo = Path(repo)
+    fetch(repo, branch)
+    now = time.time()
+    last_sync = _last_ct(repo, branch, grep=SYNC_SUBJECT)
+
+    def when(ts):
+        return fmt(datetime.fromtimestamp(ts, timezone.utc)) if ts else None
+    if last_sync and now - last_sync < fresh:
+        return {"status": "fresh", "last_sync": when(last_sync)}
+    last_trig = _last_ct(repo, branch, path=SYNC_TRIGGER)
+    pending = last_trig and now - last_trig < fresh and (not last_sync or last_sync < last_trig)
+    if not pending:
+        stamp = fmt(datetime.now(timezone.utc))
+        r = overlay_push(repo, {SYNC_TRIGGER: f"{stamp}\n".encode("utf-8")}, message=f"trigger: feishu-sync {stamp}", branch=branch)
+        if r.get("status") != "ok":
+            return {"status": "error", "error": r.get("error"), "last_sync": when(last_sync)}
+        last_trig = _last_ct(repo, branch, path=SYNC_TRIGGER) or int(now)
+    start = time.time()
+    while time.time() - start < wait:
+        time.sleep(poll)
+        fetch(repo, branch)
+        ls = _last_ct(repo, branch, grep=SYNC_SUBJECT)
+        if ls and ls >= last_trig:
+            ff_checkout(repo, branch)
+            return {"status": "synced", "waited": int(time.time() - start), "last_sync": when(ls)}
+    return {"status": "timeout", "waited": int(time.time() - start), "last_sync": when(last_sync)}
 
 
 # ---------------- 本机：导出会话、排队、推送 ----------------

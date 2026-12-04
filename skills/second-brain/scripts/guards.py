@@ -90,6 +90,31 @@ def level_problems(text: str, lines: set[int] | None) -> list[tuple[int, str]]:
     return out
 
 
+# ---------------- index 与项目卡同步 ----------------
+
+CARD_RE = re.compile(r"^projects/(?!_)[^/]+/card\.md$")
+CARD_STATE_SECTIONS = ("一句话", "现在在哪一步", "已验证到哪一级")
+
+
+def card_state(text: str) -> str:
+    """项目卡里 index「状态」列概括的那几节（一句话、现在在哪一步、已验证到哪一级）。"""
+    out, keep = [], False
+    for line in body_of(text).splitlines():
+        if line.startswith("## "):
+            keep = line[3:].strip() in CARD_STATE_SECTIONS
+            continue
+        if keep and line.strip():
+            out.append(line.strip())
+    return "\n".join(out)
+
+
+def card_state_changed(rel: str, old: str | None, new: str) -> bool:
+    """这一轮改了某张项目卡的现状（新建的卡也算），index.md 项目表那一行要跟着看一眼。"""
+    if not CARD_RE.match(rel):
+        return False
+    return old is None or card_state(old) != card_state(new)
+
+
 # ---------------- 日志 ----------------
 
 def needs_log(rel: str) -> bool:

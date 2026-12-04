@@ -788,6 +788,12 @@ def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, er
     for rel in gone:
         if not G.declared(log_text, "删除", rel):
             errors.append(f"{rel}：删掉了这个文件，但本轮日志里没有「删除：{rel}（理由）」")
+    # index.md 是 Agent 读的第一个文件，团队版和分身也照它回答：项目卡的现状变了，index 项目表那一行要同一轮跟上
+    if not all_files and "index.md" not in changed:
+        for rel in changed:
+            if (repo / rel).exists() and G.card_state_changed(rel, _head_text(repo, rel), (repo / rel).read_text(encoding="utf-8")):
+                errors.append(f"{rel}：项目卡的现状（一句话 / 现在在哪一步 / 已验证到哪一级）改了，但 index.md 没动。"
+                              "把 index.md 项目表这一行的「状态」改成新的一句话；状态确实不用改，也把 index.md 的 as_of 改成本轮时间，表示核对过")
     sources: dict[str, G.Source | None] = {}
     for p in targets:
         rel = p.relative_to(repo).as_posix()

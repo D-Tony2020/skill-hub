@@ -997,6 +997,12 @@ class TestMirror(unittest.TestCase):
         r = M.sync(self.m)
         self.assertEqual(r["pushed"], ["笔记.md"], r)
 
+    def test_config_round_trip(self):
+        M.save_mirror(self.m)
+        self.assertEqual(M.find_mirror("t")["dir"], self.m["dir"])   # save_config 只留已知键，mirrors 必须在里面
+        sbcommon.save_config(sbcommon.load_config())
+        self.assertEqual(M.find_mirror("t")["remote"], self.m["remote"])
+
     def test_obsidian_setup(self):
         M.sync(self.m)
         cfgdir = Path(tempfile.mkdtemp(dir=TMP, prefix="obs-"))

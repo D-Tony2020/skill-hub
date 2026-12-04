@@ -91,6 +91,7 @@ DEFAULTS = {
     "compile_timeout_min": 40,
     "claude_bin": "",                       # 空 = 自动找 ~/.local/bin/claude(.exe) 或 PATH
     "push": True,
+    "mirrors": [],                          # 本机只读镜像（mirror.py install 写入）：给人用 Obsidian 看
 }
 
 

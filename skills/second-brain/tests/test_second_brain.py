@@ -681,6 +681,35 @@ class TestCloudCompile(LakeBase):
         finally:
             B.now_bj, B._has_new_inputs = orig_now, orig_new
 
+    def test_trigger_sync(self):
+        bare, lake = make_remote("lake-sync", {"feishu/state.json": "{}\n"})
+        r = L.trigger_sync(lake, wait=1, poll=0.3)                        # 从没同步过：推触发文件，等不到就超时
+        self.assertEqual(r["status"], "timeout")
+        self.assertIn(L.SYNC_TRIGGER, remote_files(bare))
+        n_trig = sh("-C", str(bare), "log", "--oneline", "main", "--", L.SYNC_TRIGGER).count("\n")
+        L.trigger_sync(lake, wait=1, poll=0.3)                            # 触发还没完成：不重复推
+        self.assertEqual(sh("-C", str(bare), "log", "--oneline", "main", "--", L.SYNC_TRIGGER).count("\n"), n_trig)
+        other = clone_of(bare, "lake-sync-actions")                       # 模拟 workflow 同步完提交
+        (other / "feishu/state.json").write_text('{"im": {}}\n', encoding="utf-8")
+        sh("-C", str(other), "commit", "-qam", "feishu-sync: 2026-12-04 10:50")
+        sh("-C", str(other), "push", "-q", "origin", "main")
+        r = L.trigger_sync(lake, wait=2, poll=0.3)
+        self.assertEqual(r["status"], "fresh")                            # 刚同步过：不触发
+
+    def test_feishu_stale(self):
+        orig = B.now_bj
+        B.now_bj = lambda: B.datetime(2026, 12, 4, 10, 40, tzinfo=sbcommon.BJ)
+        try:
+            st = {"available": True, "sources": {"im": {"last_ok": "2026-12-03 21:54"}, "mail": {"last_ok": None, "unavailable": "没开通"}}}
+            self.assertIn("12 小时", B.feishu_stale(st, "2026-12-04"))
+            st["sources"]["im"]["last_ok"] = "2026-12-04 10:05"
+            self.assertIsNone(B.feishu_stale(st, "2026-12-04"))
+            self.assertIsNone(B.feishu_stale(st, "2026-12-03"))           # 补编往日：最后一次同步晚于那天结束
+            st["sources"]["im"]["last_ok"] = "2026-12-03 21:54"
+            self.assertIn("可能不全", B.feishu_stale(st, "2026-12-03"))
+        finally:
+            B.now_bj = orig
+
     def test_changed_since_paths(self):
         repo = TMP / "changed-since"
         shutil.rmtree(repo, ignore_errors=True)

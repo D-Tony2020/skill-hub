@@ -369,6 +369,38 @@ def compile_mode(date: str, intraday: bool = False, override: str | None = None)
 
 
 MODE_NAMES = {"incremental": "增量", "final": "定稿"}
+SYNC_RESULT: dict | None = None   # 这次 cloud-daily --sync 触发飞书同步的结果
+
+
+def sync_note(r: dict) -> str:
+    st = r.get("status")
+    if st == "fresh":
+        return f"{r.get('last_sync')} 刚同步过，没有再触发"
+    if st == "synced":
+        return f"这次运行开头触发，等了 {r.get('waited')} 秒，{r.get('last_sync')} 同步完"
+    if st == "timeout":
+        return f"触发后等了 {r.get('waited')} 秒还没同步完，这次用的是 {r.get('last_sync') or '更早'} 的数据"
+    return f"触发失败（{r.get('error')}），这次用的是 {r.get('last_sync') or '更早'} 的数据"
+
+
+def feishu_stale(st: dict, date: str) -> str | None:
+    """飞书没跟上时返回一句警告：当天白天超过 90 分钟没同步成功，或者补编往日时最后一次同步早于那天结束。"""
+    if not st.get("available"):
+        return "飞书湖不可用，这次没有飞书原料"
+    oks = [v.get("last_ok") for k, v in (st.get("sources") or {}).items() if k in ("im", "docs", "minutes") and not v.get("unavailable")]
+    oks = [parse_ts(str(x)) for x in oks if x]
+    oks = [x for x in oks if x]
+    if not oks:
+        return "飞书从来没有同步成功过"
+    last = min(oks)
+    now = now_bj()
+    if date == today():
+        age = (now - last).total_seconds() / 60
+        if 9 <= now.hour < 23 and age > 90:
+            return f"飞书上次同步成功在 {fmt(last)}，已经 {int(age // 60)} 小时 {int(age % 60)} 分钟没同步"
+    elif fmt(last) < f"{(datetime.strptime(date, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00":
+        return f"飞书最后一次同步在 {fmt(last)}，早于 {date} 结束，这一天的飞书原料可能不全"
+    return None
 
 
 def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None) -> dict:
@@ -392,7 +424,13 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
                  f"{len(new['sessions'] & set(sess_ids))} 个会话有更新），更早的只列条数。")
     lines = [f"# 编译输入 · {date}", "",
              f"生成：{fmt(now_bj())}（北京时间）。这份文件只在{where}；里面的原文只供你理解，不能抄进仓库。", "",
-             "## 0. 本次编译", "", f"- 模式：{MODE_NAMES.get(mode, mode)}", f"- 范围：{scope}", "",
+             "## 0. 本次编译", "", f"- 模式：{MODE_NAMES.get(mode, mode)}", f"- 范围：{scope}"]
+    if SYNC_RESULT:
+        lines.append(f"- 飞书同步：{sync_note(SYNC_RESULT)}")
+    stale = feishu_stale(feishu_st, date)
+    if stale:
+        lines.append(f"- ⚠ {stale}。这次的飞书原料不全：日回顾「缺源」照这句写明，不要写成\"飞书没有新消息\"。")
+    lines += ["",
              "## 1. 来源状态", ""]
     if L.ACTIVE:
         al = aliases_file(repo)
@@ -1446,6 +1484,9 @@ def main(argv=None) -> int:
                        help="白天每小时跑：当天有新原料就增量编，21:45 以后定稿；没有新原料就什么都不做")
         if name != "cloud-finish":
             p.add_argument("--mode", choices=["incremental", "final"], help="强制模式（默认：白天增量，21:45 以后和补编往日定稿）")
+            p.add_argument("--sync", action="store_true",
+                           help="先触发 brain-lake 的飞书同步并等它跑完（最多 --sync-wait 秒），再选日期和编译")
+            p.add_argument("--sync-wait", type=int, default=300)
         if name == "cloud-finish":
             p.add_argument("--no-push", action="store_true")
             p.add_argument("--auto", action="store_true", help="日期是自动选的：收尾后告诉你还有没有漏编的日期")
@@ -1487,6 +1528,11 @@ def main(argv=None) -> int:
                 br = load_config().get(key) or "main"
                 if L.fetch(rp, br):
                     L.ff_checkout(rp, br)
+    global SYNC_RESULT
+    if a.cmd in ("cloud-daily", "cloud-prepare") and getattr(a, "sync", False):
+        lake_arg = getattr(a, "lake", None) or os.environ.get("BRAIN_LAKE")
+        if lake_arg and (Path(lake_arg).expanduser() / ".git").exists():   # 在重建临时飞书湖之前，把最新的同步拉下来
+            SYNC_RESULT = L.trigger_sync(Path(lake_arg).expanduser(), load_config().get("lake_branch") or "main", wait=a.sync_wait)
     if a.cmd not in ("compile", "daily"):
         _activate_from_args(a)
     if a.cmd.startswith("cloud-") and not L.ACTIVE:
@@ -1503,6 +1549,8 @@ def main(argv=None) -> int:
     if a.cmd == "cloud-daily":
         res = cloud_prepare(cfg, a.date, intraday=a.intraday, mode=a.mode)
         sys.stdout.reconfigure(encoding="utf-8")
+        if SYNC_RESULT:
+            print(f"飞书同步：{sync_note(SYNC_RESULT)}", end="\n\n")
         if res["status"] != "ok":
             print(f"第二大脑云端编译：{res['note']}。不需要做任何事，直接结束。")
             return 0

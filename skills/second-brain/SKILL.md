@@ -39,7 +39,8 @@ state/probes/<日期>.json                定稿时的探针自测结果
 
 云端定时任务（北京时间 09:20–22:20 每小时一次）里依次运行：
 
-1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字> --intraday`
+1. `python <skill-hub>/skills/second-brain/scripts/brain.py cloud-daily --lake <brain-lake> --brain <知识仓库> --owner <名字> --intraday --sync`（Bash 超时设 10 分钟）
+   - `--sync`：先推一次 brain-lake 的 `triggers/feishu-sync.txt`，触发 feishu-sync workflow，等它同步完（最多 `--sync-wait` 秒，默认 300；10 分钟内同步过就跳过）再往下走。GitHub 的定时触发在 brain-lake 上不生效，飞书同步靠这一步驱动。
    - 先把两个检出快进到远端最新；选日期：先补前两天漏编的；当天在 21:45 以后必编（定稿），之前只在上次编译后有新原料时编（brain-lake 的 `feishu/items`、`claude/`、`exports/`、`config/`，或知识仓库 `inbox/` 有新提交，靠 `state/second-brain.json` 里记下的两个 HEAD 判断）。不加 `--intraday` 时仍是老规则：21:45 以后编今天，之前编昨天。没有要编的就只打印一句"不需要做任何事"。
    - 定模式：白天是**增量**（只处理上次编译之后的新原料，没有值得写的就一个文件都不改），21:45 以后、补编往日是**定稿**（再收拢日回顾、复核今天写的结论、做探针自测）。`--mode incremental|final` 可以强制。
    - 生成编译输入 `~/.second-brain/runs/<日期>/digest.md`：同一天编过的，只展开上次编译之后新进湖的飞书消息和有更新的会话（按 `state/second-brain.json` 记下的 brain-lake HEAD 做 git diff），更早的只列条数。打印填好变量的编译提示词（`references/compile-prompt.md` 按 cloud/local、incremental/final 取段落）。

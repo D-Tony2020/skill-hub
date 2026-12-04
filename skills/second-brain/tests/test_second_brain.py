@@ -775,7 +775,7 @@ class TestValidateGuards(Base):
         card.parent.mkdir(parents=True)
         body = "\n".join(f"- 条目 {i}" for i in range(20))
         card.write_text("---\nid: proj-jy\ntype: project-card\nvisibility: private\nas_of: 2026-12-03T15:00+08:00\n---\n\n"
-                        "## 现在在哪一步\n- 【判断·Agent】旧内容里的错标记不拦\n" + body + "\n", encoding="utf-8")
+                        "## 现在在哪一步\n- 【事实】进行中\n\n## 未闭环\n- 【判断·Agent】旧内容里的错标记不拦\n" + body + "\n", encoding="utf-8")
         sh("-C", str(self.repo), "add", "-A")
         sh("-C", str(self.repo), "commit", "-q", "-m", "card")
         self.cfg = dict(self.cfg, brain_repo=str(self.repo))
@@ -812,6 +812,22 @@ class TestValidateGuards(Base):
         self.assertIn("删除：projects/jy/card.md", self.errors())
         self.log("删除：projects/jy/card.md（并入别的卡）")
         self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
+
+    def test_card_state_change_needs_index(self):
+        card = self.repo / "projects/jy/card.md"
+        card.write_text(card.read_text(encoding="utf-8").replace("- 【事实】进行中", "- 【事实】驻场定在下周"), encoding="utf-8")
+        self.log("改动：projects/jy/card.md")
+        self.assertIn("index.md 没动", self.errors())
+        (self.repo / "index.md").write_text("---\nid: index\ntype: index\nvisibility: team\nas_of: 2026-12-04T10:20+08:00\n---\n\n# index\n",
+                                            encoding="utf-8")
+        self.log("改动：projects/jy/card.md、index.md")
+        self.assertNotIn("index.md 没动", self.errors())
+
+    def test_card_change_outside_state_sections_ok(self):
+        card = self.repo / "projects/jy/card.md"
+        card.write_text(card.read_text(encoding="utf-8") + "\n## 风险\n- 【事实】新风险\n", encoding="utf-8")
+        self.log("改动：projects/jy/card.md")
+        self.assertNotIn("index.md 没动", self.errors())
 
     def test_now_size_limit(self):
         now = self.repo / "now.md"
@@ -851,6 +867,29 @@ class TestPublish(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
         return brain
+
+    def test_publish_prunes_links_to_unpublished(self):
+        root = TMP / "pub-prune"
+        idx = ("---\nid: index\ntype: index\nvisibility: team\nas_of: 2026-12-04T10:00+08:00\n---\n\n# index\n\n"
+               "| ID | 卡片 |\n|---|---|\n| `x` | [card](projects/x/card.md) |\n| `y` | [card](projects/y/card.md) |\n\n"
+               "- 现在在做什么：`now.md`\n- 某个项目：`projects/<id>/card.md`；决策 `decisions.md`\n"
+               "- 人和术语：`me/people.md`（只在私库）、`me/glossary.md`\n- 每天发生了什么：`journal/`\n"
+               "看 [现状](now.md) 和 `projects/x/card.md`。\n")
+        brain = self.make(root, {"index.md": idx,
+                                 "journal/2026/12/2026-12-04.md": "---\nid: j\ntype: journal\nvisibility: private\n---\n\n日记\n",
+                                 "me/glossary.md": "---\nid: g\ntype: profile\nvisibility: team\nas_of: 2026-12-04\n---\n\n术语\n"})
+        out = root / "team"
+        res = P.publish(brain, out, "fde", None, "abc", check=False)
+        self.assertEqual(res["status"], "ok", res)
+        text = (out / "index.md").read_text(encoding="utf-8")
+        self.assertNotIn("now.md`", text)
+        self.assertNotIn("journal/", text)
+        self.assertNotIn("projects/y/card.md", text)          # 没发布的项目，表格整行删掉
+        self.assertIn("projects/x/card.md", text)
+        self.assertIn("`projects/<id>/card.md`；决策 `decisions.md`", text)   # 占位符、相对写法不动
+        self.assertIn("`me/people.md`（只在私库）、`me/glossary.md`", text)     # 已注明的不重复标
+        self.assertIn("看 现状 和 `projects/x/card.md`。", text)               # 普通段落：链接改成纯文字
+        self.assertIn("index.md", res["pruned"])
 
     def test_publish_filters_rewrites_and_is_idempotent(self):
         root = TMP / "pub1"

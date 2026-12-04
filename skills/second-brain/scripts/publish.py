@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import posixpath
 import re
 import shutil
 import sys
@@ -178,6 +179,59 @@ def reader_agents(audience: str, stamp: str) -> str:
 """
 
 
+BACKTICK = re.compile(r"`([^`\s]+)`")
+MDLINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
+PRIVATE_NOTE = "（只在私库）"
+
+
+def prune_dangling(text: str, rel: str, published: set[str], src_files: set[str]) -> tuple[str, list[str]]:
+    """团队版里指向"私库有、团队版没有"的文件或目录的引用：
+    表格行、只剩这类引用的列表项整行删掉；其他行把反引号路径标上"（只在私库）"、把链接改成纯文字。
+    带占位符（<id>）、私库里本来就不存在的写法（如单独的 decisions.md）不当成引用。返回（新文本，被处理的引用）。"""
+    base = posixpath.dirname(rel)
+    src_dirs = {posixpath.dirname(f) for f in src_files}
+    src_dirs |= {d.rsplit("/", i)[0] for d in list(src_dirs) for i in range(1, d.count("/") + 1)}
+    pub_dirs = {posixpath.dirname(f) for f in published}
+    pub_dirs |= {d.rsplit("/", i)[0] for d in list(pub_dirs) for i in range(1, d.count("/") + 1)}
+
+    def target(tok: str, link: bool) -> str | None:
+        t = tok.split("#", 1)[0].strip()
+        if not t or re.search(r"[<>{}*]|://|^mailto:", t):
+            return None
+        cands = [posixpath.normpath(posixpath.join(base, t))] if link else [t.strip("/"), posixpath.normpath(posixpath.join(base, t))]
+        for c in cands:
+            c = c.strip("/")
+            if c in src_files or c in src_dirs:
+                return c
+        return None
+
+    def dangling(c: str) -> bool:
+        return c not in published and c not in pub_dirs
+
+    out, gone = [], []
+    for line in text.split("\n"):
+        refs = [(m, target(m.group(1), False), False) for m in BACKTICK.finditer(line)]
+        refs += [(m, target(m.group(2), True), True) for m in MDLINK.finditer(line)]
+        refs = [(m, c, link) for m, c, link in refs if c]
+        bad = [(m, c, link) for m, c, link in refs if dangling(c)]
+        if not bad:
+            out.append(line)
+            continue
+        gone += [c for _, c, _ in bad]
+        s = line.lstrip()
+        is_item = bool(re.match(r"([-*+]|\d+\.)\s", s))
+        if s.startswith("|") or (is_item and len(bad) == len(refs)):
+            continue
+        for m, c, link in sorted(bad, key=lambda x: x[0].start(), reverse=True):
+            a, b = m.span()
+            if link:
+                line = line[:a] + m.group(1) + line[b:]
+            elif not line[b:].startswith(PRIVATE_NOTE):
+                line = line[:b] + PRIVATE_NOTE + line[b:]
+        out.append(line)
+    return "\n".join(out), sorted(set(gone))
+
+
 def collect(brain: Path, audience: str, aliases: Path | None, source_commit: str) -> tuple[dict[str, str], dict]:
     aud = load_audience(brain, audience)
     redact = yaml_file(brain / ".brain" / "redact.yml") or {}
@@ -208,6 +262,14 @@ def collect(brain: Path, audience: str, aliases: Path | None, source_commit: str
         report["included"].append(rel)
     if leg:
         files["entities/代号对照.md"] = leg
+    # 指向私库里有、团队版没发布的文件（now.md、journal/ 这类）的行：删掉或标注，免得读团队版的 Agent 照着去找
+    src_files = {p.relative_to(brain).as_posix() for p in brain.rglob("*") if p.is_file() and ".git" not in p.parts}
+    report["pruned"] = {}
+    for rel in list(files):
+        if rel.endswith(".md"):
+            files[rel], gone = prune_dangling(files[rel], rel, set(files), src_files)
+            if gone:
+                report["pruned"][rel] = gone
     files["AGENTS.md"] = reader_agents(audience, stamp)
     files["README.md"] = ("# Dean 第二大脑 · 团队版\n\n由私有知识仓库自动生成，Dean 审核后合并。Agent 从 [AGENTS.md](AGENTS.md) 开始读，"
                           "人从 [index.md](index.md) 开始读。不要手改。\n")
@@ -242,7 +304,7 @@ def _comparable(files: dict[str, str]) -> dict[str, str]:
 def publish(brain: Path, out: Path, audience: str, aliases: Path | None, source_commit: str, check: bool) -> dict:
     files, report = collect(brain, audience, aliases, source_commit)
     res = {"status": "ok", "audience": audience, "files": len(files), "included": len(report["included"]),
-           "skipped": report["skipped"], "leaks": report["leaks"]}
+           "skipped": report["skipped"], "leaks": report["leaks"], "pruned": report.get("pruned", {})}
     if report["leaks"]:
         res.update(status="error", error="有文件没通过泄漏检查，整次发布取消，什么都没写")
         return res

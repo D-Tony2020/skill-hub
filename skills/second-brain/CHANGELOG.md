@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0 - 2026-12-04
+
+- 新增 `scripts/mirror.py`：知识仓库的本机只读镜像，让人用 Obsidian 随时看编译结果（Dean 在设计方案上提的需求：消费者多一个"我"）。
+  - `install` 单独克隆、排除 `.obsidian/`、新笔记默认进 `inbox/manual/`、登记 Obsidian 库、注册计划任务 `SecondBrainMirror`（每 10 分钟 + 登录时）。
+  - `sync` 对齐远端；`inbox/manual/` 里停笔 5 分钟的笔记先推回去，下一轮编译并入；其他被改过的已跟踪文件先备份再覆盖；推送失败不丢笔记。
+  - 镜像根目录写「镜像状态.md」（不进仓库），连续失败弹 Windows 通知；`status` / `uninstall`；`--no-inbox` 做纯只读镜像（例如 brain-lake）。
+  - 镜像要提交笔记而机器上没有全局 git 身份时，照抄 Agent 工作副本里的 `user.name` / `user.email`。
+
 ## 0.5.4 - 2026-12-04
 
 - 编译提示词：同事在团队群里分享的文档、方法、经验也算"会改变下一步"的东西；日回顾「做了什么」单列「团队与方法」一组，值得沉淀的标"→ playbook 候选"（12-04 的编译把 FDE 群里一份 FDE 全流程文档和一条 PR 划分原则当成闲聊略过了）。

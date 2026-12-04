@@ -1,6 +1,6 @@
 ---
 name: second-brain
-description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务白天每小时读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，增量编译日回顾、更新 now.md 和项目卡，22:20 定稿（复核 + 探针自测），校验（含日志、改动幅度、硬锚点）后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
+description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务白天每小时读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，增量编译日回顾、更新 now.md 和项目卡，22:20 定稿（复核 + 探针自测），校验（含日志、改动幅度、硬锚点）后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑""我想在 Obsidian 里看第二大脑 / 本机镜像没更新"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
 license: Proprietary
 ---
 
@@ -16,6 +16,7 @@ license: Proprietary
 | --- | --- | --- |
 | GitHub Actions（不在本 Skill） | 飞书增量同步进 brain-lake 的 `feishu/` | brain-lake 仓库里的工作流 |
 | 本机 Claude Code / 桌面版 | 会话结束写会话卡，把卡和过滤后的会话推到 brain-lake；会话开始补推漏掉的、拉取知识仓库 | SessionEnd / SessionStart hook |
+| 本机计划任务（可选） | 知识仓库的只读镜像，给人用 Obsidian 看；inbox/manual 里写的笔记推回去 | `mirror.py sync`（见「本机只读镜像」） |
 | Claude 云端定时任务（北京时间 09:20–22:20 每小时） | 克隆知识仓库、brain-lake、skill-hub，会话本身就是编译器；白天有新原料就增量编当天，22:20 那次定稿 | `brain.py cloud-daily --intraday` → 照提示词编译 → `brain.py cloud-finish --intraday` |
 
 ## brain-lake 目录约定
@@ -74,6 +75,20 @@ state/probes/<日期>.json                定稿时的探针自测结果
 - 每个会话导出两份：`claude/sessions/<开始月份>/<sid>.md`（版式同本机原始湖的 Markdown）和 `.json`（sessions 行 + 各轮 items，云端据此重建会话湖）。和远端一样的不推。编译自己起的会话不导出。
 - 推送方式：在 `origin/main` 的树上叠加队列里的文件生成一个提交直接推送，不动克隆的工作区和暂存区；被拒（别人先推了）就重拉再叠，不会卡在冲突里。推完克隆能快进就快进。
 - 离线、没配置克隆、被另一个进程占着：文件留在 `~/.second-brain/outbox/`，下一次 hook 或 `session_card.py push` 再推。日志 `~/.second-brain/logs/lake-push.log`。
+
+## 本机只读镜像（给人用 Obsidian 看）
+
+让 Dean 自己也成为一个消费者：在本机放一份知识仓库的只读镜像，用 Obsidian（或任何 Markdown 编辑器）当库打开，随时看到最新的编译结果。
+
+- 安装（Windows 要在 Claude 桌面版容器外运行，例如 PowerShell 工具或普通终端，否则 Obsidian 库列表和计划任务写进的是容器私有的那份）：
+  `python $S/mirror.py install --dir <镜像目录> [--name 第二大脑] [--interval 10]`。远端默认取配置里 `brain_repo` 的 origin。它会：
+  - 单独克隆一份，不和 Agent 的工作副本混用；`.obsidian/`、`.trash/` 和根目录的「镜像状态.md」写进本地 `.git/info/exclude`；
+  - 写 `.obsidian/app.json`，新笔记默认放进 `inbox/manual/`；Obsidian 没开着时把这个目录登记进 Obsidian 的库列表（开着就提示在 Obsidian 里「打开文件夹作为仓库」）；
+  - 注册计划任务 `SecondBrainMirror`（登录时和每 N 分钟，用 pythonw 跑 `mirror.py sync`，不弹窗）；非 Windows 打印一行 crontab。
+- 同步（`mirror.py sync`）：fetch → 记下 `inbox/manual/` 里新建或改过的笔记 → 其他改过的已跟踪文件备份到 `~/.second-brain/mirror-overwritten/` → `reset --hard origin/main` → 笔记写回，停笔 5 分钟以上的提交并推送（推送失败就撤掉本地提交、保留文件，下次再推），下一轮编译把它并进正文。网络失败时改走安装时记下的代理再试一次。
+- 状态：镜像根目录的「镜像状态.md」（Obsidian 里直接能看）、`mirror.py status`、日志 `~/.second-brain/mirror.log`；连续失败约 1 小时、6 小时各弹一次 Windows 通知。
+- 只要纯只读（例如再镜像一份 brain-lake 查原文）：`install --name 原始湖 --remote <URL> --no-inbox`。卸载：`mirror.py uninstall --name <名字> [--delete]`。
+- 镜像只在本机，不要开 Obsidian Sync / Publish：知识仓库是私有的。
 
 ## 原始湖 agent-sessions（本机）
 

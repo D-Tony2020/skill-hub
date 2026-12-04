@@ -905,5 +905,115 @@ class TestPublish(unittest.TestCase):
         self.assertFalse(out.exists())
 
 
+import mirror as M  # noqa: E402
+
+
+def g(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, encoding="utf-8")
+
+
+class TestMirror(unittest.TestCase):
+    """本机只读镜像：跟随远端、inbox 笔记停笔后推送、其他改动备份后覆盖、推送失败不丢笔记。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.update(GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.com")
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp(dir=TMP, prefix="mirror-"))
+        self.origin = root / "origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(self.origin)], check=True, capture_output=True)
+        self.work = root / "work"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.work)], check=True, capture_output=True)
+        (self.work / "now.md").write_text("v1\n", encoding="utf-8")
+        (self.work / "inbox" / "manual").mkdir(parents=True)
+        (self.work / "inbox" / "manual" / ".gitkeep").write_text("", encoding="utf-8")
+        g(self.work, "add", "-A")
+        g(self.work, "commit", "-qm", "init")
+        g(self.work, "push", "-q", "origin", "HEAD:main")
+        self.mdir = root / "mirror"
+        self.m = {"name": "t", "dir": str(self.mdir), "remote": str(self.origin), "branch": "main", "interval_min": 10,
+                  "inbox": "inbox/manual", "proxy": ""}
+
+    def upstream(self, text):
+        g(self.work, "pull", "-q", "origin", "main")
+        (self.work / "now.md").write_text(text, encoding="utf-8")
+        g(self.work, "commit", "-qam", "up")
+        g(self.work, "push", "-q", "origin", "HEAD:main")
+
+    def test_follow_remote_and_back_up_local_edits(self):
+        r = M.sync(self.m)
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual((self.mdir / "now.md").read_text(encoding="utf-8"), "v1\n")
+        self.assertIn(".obsidian/", (self.mdir / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+        self.assertTrue((self.mdir / M.STATUS_FILE).exists())
+        self.upstream("v2\n")
+        (self.mdir / "now.md").write_text("我在镜像里改的\n", encoding="utf-8")
+        r = M.sync(self.m)
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual((self.mdir / "now.md").read_text(encoding="utf-8"), "v2\n")
+        self.assertEqual(r["backed_up"], ["now.md"])
+        backups = list((M.SB_HOME / "mirror-overwritten").rglob("now.md"))
+        self.assertTrue(any(b.read_text(encoding="utf-8") == "我在镜像里改的\n" for b in backups))
+        self.assertEqual(g(self.mdir, "status", "--porcelain").stdout.strip(), "")   # 状态文件和 .obsidian 都被排除
+
+    def test_inbox_note_pushed_after_settling(self):
+        M.sync(self.m)
+        inbox = self.mdir / "inbox" / "manual"
+        old, fresh = inbox / "想法.md", inbox / "草稿.md"
+        old.write_text("周五去果如前要带的东西\n", encoding="utf-8")
+        t = time.time() - 600
+        os.utime(old, (t, t))
+        fresh.write_text("还没写完\n", encoding="utf-8")
+        self.upstream("v2\n")   # 远端同时有新提交
+        r = M.sync(self.m)
+        self.assertEqual(r["status"], "ok", r)
+        self.assertEqual(r["pushed"], ["想法.md"])
+        self.assertEqual(r["held"], ["草稿.md"])
+        self.assertTrue(fresh.exists())
+        self.assertEqual((self.mdir / "now.md").read_text(encoding="utf-8"), "v2\n")
+        g(self.work, "pull", "-q", "origin", "main")
+        self.assertEqual((self.work / "inbox" / "manual" / "想法.md").read_text(encoding="utf-8"), "周五去果如前要带的东西\n")
+        self.assertFalse((self.work / "inbox" / "manual" / "草稿.md").exists())
+        n = g(self.origin, "rev-list", "--count", "main").stdout.strip()
+        r = M.sync(self.m)   # 再同步一次：已推过的不重复提交
+        self.assertEqual(r["pushed"], [])
+        self.assertEqual(g(self.origin, "rev-list", "--count", "main").stdout.strip(), n)
+
+    def test_push_failure_keeps_note(self):
+        M.sync(self.m)
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        note = self.mdir / "inbox" / "manual" / "笔记.md"
+        note.write_text("要推的\n", encoding="utf-8")
+        t = time.time() - 600
+        os.utime(note, (t, t))
+        r = M.sync(self.m)
+        self.assertEqual(r["status"], "error")
+        self.assertTrue(note.exists())
+        self.assertEqual(g(self.mdir, "rev-parse", "HEAD").stdout, g(self.mdir, "rev-parse", "origin/main").stdout)
+        hook.unlink()
+        r = M.sync(self.m)
+        self.assertEqual(r["pushed"], ["笔记.md"], r)
+
+    def test_obsidian_setup(self):
+        M.sync(self.m)
+        cfgdir = Path(tempfile.mkdtemp(dir=TMP, prefix="obs-"))
+        (cfgdir / "obsidian.json").write_text(json.dumps({"vaults": {"a": {"path": "C:/other", "ts": 1}}}), encoding="utf-8")
+        orig = (M.obsidian_config_dir, M.obsidian_running)
+        M.obsidian_config_dir, M.obsidian_running = (lambda: cfgdir), (lambda: False)
+        try:
+            self.assertIn("已登记", M.setup_obsidian(self.mdir, "inbox/manual"))
+            self.assertIn("已经有", M.setup_obsidian(self.mdir, "inbox/manual"))
+            M.obsidian_running = lambda: True
+            (cfgdir / "obsidian.json").write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+            self.assertIn("正开着", M.setup_obsidian(self.mdir, "inbox/manual"))
+        finally:
+            M.obsidian_config_dir, M.obsidian_running = orig
+        app = json.loads((self.mdir / ".obsidian" / "app.json").read_text(encoding="utf-8"))
+        self.assertEqual(app["newFileFolderPath"], "inbox/manual")
+
+
 if __name__ == "__main__":
     unittest.main()

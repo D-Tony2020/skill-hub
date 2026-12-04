@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 - 2026-12-04
+
+- 修 mirror.py：镜像配置存不进 `~/.second-brain/config.json`（`save_config` 只保留已知键，`mirrors` 不在里面），计划任务里的 `sync` 报"还没有镜像"。
+
 ## 0.6.0 - 2026-12-04
 
 - 新增 `scripts/mirror.py`：知识仓库的本机只读镜像，让人用 Obsidian 随时看编译结果（Dean 在设计方案上提的需求：消费者多一个"我"）。

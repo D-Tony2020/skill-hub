@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3 - 2026-12-05
+
+修 Windows 上会话 hook 狂弹终端窗口：连着恢复或结束几个会话，十几分钟里堆出 168 个抢焦点的空白 Windows Terminal 窗口。
+
+- session_card.py `_spawn()`：后台 worker 原来用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 启动。`CREATE_NO_WINDOW` 和 `DETACHED_PROCESS` 一起用时会被系统忽略，worker 没有控制台，它跑的每一条 git（`lake.py`、`brain.py`）都会新开一个控制台；Win11 默认交给 Windows Terminal，每条命令弹一个窗口。改成只用 `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`（仍尝试脱离作业对象）：worker 有一个看不见的控制台，子进程都继承它。hook 返回后 worker 照样在后台跑完。
+- 实测：本机触发一次 session-start，worker 完成收割、提交和推送，新开的终端窗口数为 0。
+
 ## 0.6.2 - 2026-12-04
 
 分身的闭环评测发现两处团队版问题：团队版 index 列了 `now.md`、`journal/`（没发布），分身照着说；index 的项目状态停在 12-03 21:00，比项目卡旧（HG 驻场已定在 12-07 那周，index 还写"待定"）。

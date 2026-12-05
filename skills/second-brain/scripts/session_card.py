@@ -431,7 +431,10 @@ def _spawn(args: list[str]) -> None:
     out = open(LOG.parent / "card-worker.log", "a", encoding="utf-8")
     kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=clean_child_env(), close_fds=True)
     if os.name == "nt":
-        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW：给 worker 一个看不见的控制台，它跑的 git 等子进程都继承它。
+        # 不能加 DETACHED_PROCESS：那样 CREATE_NO_WINDOW 会被忽略，worker 没有控制台，
+        # 每个子进程都会新开一个控制台，Win11 默认交给 Windows Terminal，就是一串抢焦点的空白窗口。
+        flags = 0x00000200 | 0x08000000
         try:
             subprocess.Popen(args, creationflags=flags | 0x01000000, **kw)  # 能脱离作业对象就脱离
         except OSError:

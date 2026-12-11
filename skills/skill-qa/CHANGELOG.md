@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-11-30
+
+- **新增 G0 意图分诊**（负责人定的"质检前先对齐意图"）：读 Skill 根目录的 `INTENT.md`（skill-intent 产出；旧位置 `references/intent.md` 也认，但提示迁移）。只有结论 aligned、范围 team / org 才通过；没有目标卡、格式不对或 needs-clarification 为"未通过"（需修改，退回生产者）；结论 rejected 或范围是 personal / customer 时整体结论直接为"不收录"。官方镜像（hub.yaml 有 upstream）跳过。读取器内置在 qa.mjs 里，单独安装也能用；目标卡的完整校验仍由 skill-intent 的 `IT check` 和仓库策略门负责
+- `INTENT.md` 不进发布包，但计入内容哈希：改了目标卡，报告随之失效
+- 流程增加第 0 步，结论表补上目标卡相关条件
 
 - 修复：`tests/qa.test.mjs` 在 Windows 上加载失败（动态导入传了 `C:\...` 绝对路径，改为 file:// URL）。CI 跑在 Linux 上所以之前没暴露
 

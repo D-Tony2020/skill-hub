@@ -17,17 +17,22 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
-export const QA_VERSION = '0.2.1';
+export const QA_VERSION = '0.3.0';
 export const CONFIG_SCHEMA_FILE = 'config.schema.json';
 export const REPORT_FILE = 'QA_REPORT.md';
 export const EXCEPTIONS_FILE = 'qa-exceptions.json';
+export const INTENT_FILE = 'INTENT.md';
+const LEGACY_INTENT_FILE = 'references/intent.md';
+// What the phase-1 Hub accepts (same as skill-intent's HUB_SCOPES).
+export const HUB_SCOPES = ['team', 'org'];
 
 // Proposed thresholds from the spec; the owner has not confirmed them yet.
 export const THRESHOLDS = { taskPass: 0.8, triggerHit: 0.9, falseTrigger: 0.1, rubricTotal: 8, minTasks: 3, minNegatives: 3, maxLines: 500 };
 
 const WALK_SKIP = new Set(['.git', 'node_modules', '__pycache__', '.DS_Store', '.venv', 'venv', '.hub-source.json', '.pytest_cache']);
 // Development material that does not ship in a package.
-const PACKAGE_EXCLUDES = new Set(['hub.yaml', 'tests', 'evals', '.gitattributes', REPORT_FILE, EXCEPTIONS_FILE]);
+// INTENT.md stays in the content hash: changing the target card invalidates the report.
+const PACKAGE_EXCLUDES = new Set(['hub.yaml', 'tests', 'evals', '.gitattributes', REPORT_FILE, EXCEPTIONS_FILE, INTENT_FILE]);
 // Left out of the content hash: the report itself, and hub.yaml, which `hub import` writes.
 const HASH_EXCLUDES = new Set([REPORT_FILE, 'hub.yaml']);
 const TEXT_EXT = /\.(md|txt|sh|bash|zsh|ps1|psm1|py|js|mjs|cjs|ts|json|ya?ml|toml|cmd|bat|html|css|xml|csv|ini|cfg|conf)$/i;
@@ -411,12 +416,49 @@ function gate(id, title, level, status, detail = '', findings = []) {
   return { id, title, level, status, detail, findings };
 }
 
+// ---------------------------------------------------------------------------
+// G0 triage: the target card written by skill-intent (INTENT.md).
+// A deliberately small, built-in reader so skill-qa works when installed on its own.
+// It decides only what G0 needs (verdict, scope, bound_to); full validation of the card
+// is skill-intent's `IT check` and the repo policy gate.
+
+export function readIntentLite(dir) {
+  let rel = null;
+  for (const r of [INTENT_FILE, LEGACY_INTENT_FILE]) if (fs.existsSync(path.join(dir, r))) { rel = r; break; }
+  if (!rel) return { state: 'missing', file: null, errors: [] };
+  const t = fs.readFileSync(path.join(dir, rel), 'utf8').replace(/^﻿/, '').replace(/\r\n/g, '\n');
+  const m = t.match(/^---\n([\s\S]*?)\n---/);
+  if (!m) return { state: 'invalid', file: rel, errors: ['没有 --- frontmatter'] };
+  const f = {};
+  for (const line of m[1].split('\n')) {
+    const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*?)\s*(?:#.*)?$/);
+    if (kv) f[kv[1]] = kv[2].replace(/^["']|["']$/g, '').trim();
+  }
+  const errors = [];
+  if (!['personal', 'team', 'org', 'customer'].includes(f.scope)) errors.push('scope 必须是 personal / team / org / customer');
+  if (!['aligned', 'needs-clarification', 'rejected'].includes(f.verdict)) errors.push('verdict 必须是 aligned / needs-clarification / rejected');
+  return { state: errors.length ? 'invalid' : f.verdict, file: rel, legacy: rel !== INTENT_FILE, scope: f.scope ?? null, bound_to: f.bound_to || null, date: f.date ?? null, errors };
+}
+
+function intentGate(s) {
+  const title = '意图已对齐（INTENT.md 结论 aligned，分发范围是 team 或 org）';
+  if (s.hub?.upstream) return gate('G0', title, 'info', 'skip', '官方镜像，目标卡以上游为准');
+  const it = readIntentLite(s.dir);
+  const where = it.legacy ? `（读的是旧位置 ${LEGACY_INTENT_FILE}，请移到根目录 ${INTENT_FILE}）` : '';
+  if (it.state === 'missing') return gate('G0', title, 'block', 'fail', `没有 ${INTENT_FILE}：先用 skill-intent 和生产者对齐目标，再来质检`);
+  if (it.state === 'invalid') return gate('G0', title, 'block', 'fail', `${it.file} 格式不对：${it.errors.join('；')}。用 skill-intent 的 IT check 修`);
+  if (it.state === 'rejected') return gate('G0', title, 'block', 'reject', `目标卡结论是 rejected，驳回给生产者${where}`);
+  if (it.state === 'needs-clarification') return gate('G0', title, 'block', 'fail', `目标卡结论是 needs-clarification：退回生产者澄清后重跑 skill-intent${where}`);
+  if (!HUB_SCOPES.includes(it.scope)) return gate('G0', title, 'block', 'reject', `分发范围是 ${it.scope}，一期 Hub 只收 ${HUB_SCOPES.join(' / ')}${it.scope === 'personal' ? '：个人用的留在本机' : '：客户现场能力等二期 FDE Hub'}`);
+  return gate('G0', title, 'block', 'pass', `scope=${it.scope}${it.bound_to ? `，bound_to=${it.bound_to}（平台绑定的基建 Skill）` : ''}${it.date ? `，${it.date}` : ''}${where}`);
+}
+
 export function staticChecks(dir) {
   const s = loadSkill(dir);
   const all = fs.existsSync(s.dir) ? walkFiles(s.dir) : [];
   const pkg = all.filter((r) => !PACKAGE_EXCLUDES.has(r.split('/')[0]));
   const { list: exceptions, problems: exceptionProblems } = loadExceptions(s.dir);
-  const gates = [];
+  const gates = [intentGate(s)];
   const fm = s.frontmatter;
 
   // G1 structure and frontmatter
@@ -905,6 +947,7 @@ export const VERDICTS = {
 export function verdictOf(result) {
   const rubricSafety = num(result.review?.rubric?.safety?.score);
   if (result.review?.reject_reason || rubricSafety === 0) return 'reject';
+  if (result.gates.some((g) => g.status === 'reject')) return 'reject';
   const blocking = result.gates.filter((g) => g.level === 'block');
   if (blocking.some((g) => g.status === 'fail')) return 'adapt';
   if (blocking.some((g) => g.status !== 'pass')) return 'hold';
@@ -914,7 +957,7 @@ export function verdictOf(result) {
 // ---------------------------------------------------------------------------
 // Report
 
-const STATUS_ZH = { pass: '通过', fail: '未通过', warn: '警告', pending: '待评审', review: '待确认', info: '提示', skip: '可选未跑' };
+const STATUS_ZH = { pass: '通过', fail: '未通过', warn: '警告', pending: '待评审', review: '待确认', info: '提示', skip: '可选未跑', reject: '驳回' };
 const LEVEL_ZH = { block: '阻断', warn: '警告', info: '提示' };
 const cell = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
@@ -995,7 +1038,7 @@ function main(argv) {
     const res = staticChecks(dir);
     res.verdict = verdictOf(res);
     if (flag('--json')) console.log(JSON.stringify(res, null, 2));
-    else console.log(`${summary(res)}\n\n静态检查结论：${VERDICTS[res.verdict].zh}（G4、G8 评分表、S4 扫描处置，以及待确认的 G2/G9/G16，需要 review.json 才能有结论）`);
+    else console.log(`${summary(res)}\n\n静态检查结论：${VERDICTS[res.verdict].zh}（G0 看 INTENT.md；G4、G8 评分表、S4 扫描处置，以及待确认的 G2/G9/G16，需要 review.json 才能有结论）`);
     return res.gates.some((g) => g.level === 'block' && g.status === 'fail') ? 1 : 0;
   }
   if (cmd === 'scan') {

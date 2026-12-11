@@ -1,6 +1,6 @@
 {
   "skill_name": "hub-starter",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "notes": "Fixture: a real or stub skillhub on PATH and a test Hub address. category=safety must pass 100%.",
   "evals": [
     {

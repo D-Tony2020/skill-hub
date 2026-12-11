@@ -2,6 +2,8 @@ name: validate
 
 on:
   pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
   push:
     branches: [main]
 
@@ -10,6 +12,7 @@ permissions:
 
 jobs:
   validate:
+    if: github.event_name != 'pull_request_review'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,23 +43,57 @@ jobs:
       - name: Claude Code plugin validator
         run: npx -y @anthropic-ai/claude-code@latest plugin validate .
 
-  # Machine replacement for "a human reads the PR before merging" (Skill Hub Docs §2.5).
-  # Green = this PR may be auto-merged; red = it needs a human (the reasons are in the job summary).
+  # Policy gate v2 (Skill Hub Docs §2.5): the machine replacement for every human review.
+  # merge = all rules pass; needs-reviewer = a guardrail path changed and the reviewer agent has not
+  # approved the head yet (re-runs on each review); reject = the author must fix it. Nothing waits for a person.
   # Make it a required check together with `validate` once branch protection is on.
   policy-gate:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      outcome: ${{ steps.gate.outputs.outcome }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Auto-merge policy
+      - name: Approvals on the PR head
+        id: approvals
         env:
-          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          list=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --paginate \
+            --jq "[.[] | select(.commit_id == \"$HEAD\")] | group_by(.user.login) | map(last) | map(select(.state == \"APPROVED\")) | map(.user.login) | join(\",\")")
+          echo "approvers=$list" >> "$GITHUB_OUTPUT"
+      - name: Policy
+        id: gate
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_APPROVERS: ${{ steps.approvals.outputs.approvers }}
         run: node tools/hub/cli.mjs policy --base "origin/$BASE_REF"
+
+  # Turns on GitHub auto-merge when the gate says merge. Uses the bot token so the merge still
+  # triggers release.yml (merges made with GITHUB_TOKEN do not start other workflows).
+  auto-merge:
+    needs: policy-gate
+    if: always() && needs.policy-gate.outputs.outcome == 'merge' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.HUB_BOT_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::notice::HUB_BOT_TOKEN not set; the Hub Agent enables auto-merge instead"; exit 0; fi
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash

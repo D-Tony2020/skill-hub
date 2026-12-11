@@ -2,7 +2,7 @@
 // Publish every `published` skill in this repo to a self-hosted SkillHub (phase 1: the Hub machine on the LAN).
 //
 //   npm run publish:local -- [--dry-run] [--skill <name>] [--force] [--skip-qa "<reason>"]
-//                            [--registry <url>] [--namespace <slug>] [--visibility public|namespace-only|private]
+//                            [--registry <url>] [--namespace <slug>] [--visibility namespace-only|public|private]  (default namespace-only)
 //
 // Needs the SkillHub CLI (`npm i -g @astron-team/skillhub`) and a one-time
 // `skillhub login --registry <url>`. The registry is always passed explicitly:
@@ -45,7 +45,7 @@ function parseArgs(argv) {
     registry: def.registry,
     registrySource: def.source,
     namespace: process.env.SKILLHUB_NAMESPACE || 'blacklake',
-    visibility: process.env.SKILLHUB_VISIBILITY || 'public',
+    visibility: process.env.SKILLHUB_VISIBILITY || 'namespace-only',
     skill: null, dryRun: false, force: false, skipQa: null,
   };
   for (let i = 0; i < argv.length; i += 1) {

@@ -1,9 +1,9 @@
-# skill-qa 报告：skill-hub-ops 0.2.0
+# skill-qa 报告：skill-hub-ops 0.2.1
 
 **结论：可分发**（SkillHub 分级：include）。可以导入 skill-hub 仓库（hub import），提 PR 时附上本报告。
 
-- 日期：2026-11-27；skill-qa 0.2.1；评审：agent
-- 内容哈希：`442e5b9853e09f579c06a41d50f536ee07703209c41836e90d9cc1da5c2adc90`（改动任何文件后报告即失效，需重跑）
+- 日期：2026-11-30；skill-qa 0.2.1；评审：agent
+- 内容哈希：`37b76b9bacc3482463ba9a03da36f926b5798a2e1aa04ab9de2e970008bd6a12`（改动任何文件后报告即失效，需重跑）
 - 阈值为规范建议值（评测 80%、触发 90%、误触发 10%、评分 8/10），待负责人确认
 
 ## 门禁
@@ -13,7 +13,7 @@
 | G1 | 结构与 frontmatter 合规（agentskills 规范 + Claude 限制） | 阻断 | 通过 |  |
 | G2 | SKILL.md 提到的文件都在，或属于已声明的依赖 Skill | 阻断 | 通过 |  |
 | G3 | 不写死自己的安装路径 | 阻断 | 通过 |  |
-| G4 | 依赖（Skill、命令、环境变量）全部写进 requires | 阻断 | 通过 | 已声明：{"commands":["node","npm","git"]}；脚本里用到但未声明的命令候选：skillhub；skillhub 只在第 5 节"提交到 SkillHub"由发布人使用，已写进 hub.yaml notes 和适用前提；不放进 requires，免得只做分诊、巡检的维护者被提示缺依赖 |
+| G4 | 依赖（Skill、命令、环境变量）全部写进 requires | 阻断 | 通过 | 已声明：{"commands":["node","npm","git"]}；脚本里用到但未声明的命令候选：skillhub；skillhub 只在"提交到 SkillHub"一节由发布人使用，已写进 hub.yaml notes 和适用前提；不放进 requires，免得只做分诊、巡检的维护者被提示缺依赖 |
 | G5 | （可选）evals 至少 3 条任务用例 + 3 条不该触发用例 | 提示 | 通过 | 任务用例 6 条（要求 ≥ 3），不该触发用例 5 条（要求 ≥ 3），该触发用例 7 条 |
 | G6 | （可选）任务评测通过率 ≥ 80%，且不低于不装 Skill 的基线 | 提示 | 可选未跑 | 默认不跑；需要时用 skill-creator 跑并写进 review.json |
 | G7 | （可选）触发评测：该触发的 ≥ 90%，误触发 ≤ 10% | 提示 | 可选未跑 | 默认不跑；需要时用 skill-creator 跑并写进 review.json |
@@ -28,7 +28,7 @@
 | G16 | 状态位写进 config.schema.json（固定/预设/实例/角色四层 + 首次引导） | 阻断 | 通过 | 10 个状态位，4 个需要问用户 |
 | S1 | 没有“下载即执行”、高危删除等危险操作 | 阻断 | 通过 |  |
 | S2 | 包体积与目录限制（单文件 ≤ 10 MB，总计 ≤ 100 MB，无顶层 bin/） | 阻断 | 通过 | 9 个文件，29 KB |
-| S4 | 安全扫描器（与 SkillHub 同款）的每条告警都已处置：修复，或登记为例外 | 阻断 | 通过 | cisco skill-scanner (default policy)：SAFE 共 0 条，MEDIUM 及以上 0 条 |
+| S4 | 安全扫描器（与 SkillHub 同款）的每条告警都已处置：修复，或登记为例外 | 警告 | 警告 | 本机没有扫描器（skill-scanner 不可用（pip install cisco-ai-skill-scanner）），发布到 SkillHub 时由服务端扫描兜底 |
 | R1 | SKILL.md 写明源码仓库，以及更新和反馈问题的方式 | 阻断 | 通过 |  |
 | S3 | 写明 license（SkillHub 扫描会提示） | 提示 | 通过 |  |
 
@@ -37,13 +37,14 @@
 | 项 | 分数（0–2） | 依据 |
 | --- | --- | --- |
 | 触发 | 2 | description 列出上架/发布/回滚/下架/套件/同步镜像/巡检等说法，并逐一写明质检、对齐、接入、安装交给哪个 Skill |
-| 可执行 | 2 | 第 0 节先找仓库与 Hub，第 1 节铁律，12 节按操作类型分；5 份 references 都写了在哪一节读；128 行 |
-| 确定性 | 2 | 新建、导入、升版本、套件检查、镜像同步、发布都调用仓库 tools/hub 与 publish-local.mjs，有 lib.test/chain.test；网页审批属于负责人人工步骤 |
-| 安全 | 2 | 铁律：不推 main、不合并、不改 CI、不代填密码、不自批例外；上一版未审完先停；删除本机副本需用户同意；扫描 SAFE |
+| 可执行 | 2 | 第 0 节先找仓库与 Hub，第 1 节铁律，按操作类型分节；references 都写了在哪一节读 |
+| 确定性 | 2 | 新建、导入、升版本、套件检查、镜像同步、发布都调用仓库 tools/hub 与 publish-local.mjs，有单元测试 |
+| 安全 | 2 | 铁律：不推 main、不合并、不改 CI、不代填密码、不自批例外；上一版未审完先停；默认团队内可见，扫描 SAFE 才能自动发布 |
 | 可移植 | 2 | 仓库位置按 SKILL_HUB_DIR → profile → ~/skill-hub 解析，找不到就问；bound_to skill-hub 已在适用前提写明 |
 
 ## 备注
 
 - 按负责人 2026-11-26 决定，评测（G6/G7）可选，本次只做静态质检
+- 0.2.1 只改 config.schema.json 的 visibility 默认值（public → namespace-only），按负责人 2026-11-30 决定
 
-<!-- skill-qa {"qa_version":"0.2.1","name":"skill-hub-ops","version":"0.2.0","verdict":"include","hash":"442e5b9853e09f579c06a41d50f536ee07703209c41836e90d9cc1da5c2adc90","date":"2026-11-27"} -->
+<!-- skill-qa {"qa_version":"0.2.1","name":"skill-hub-ops","version":"0.2.1","verdict":"include","hash":"37b76b9bacc3482463ba9a03da36f926b5798a2e1aa04ab9de2e970008bd6a12","date":"2026-11-30"} -->

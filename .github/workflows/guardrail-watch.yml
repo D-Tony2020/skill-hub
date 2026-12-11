@@ -1,0 +1,56 @@
+name: guardrail-watch
+
+# Compensating control for "no human review" (Skill Hub Docs §2.5).
+# Every change to a guardrail path that lands on main opens a [hub-alert] issue, so the owner is
+# notified (never asked). If the full checks fail on the new main, a revert PR is opened automatically.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/**'
+      - 'tools/hub/policy.mjs'
+      - 'tools/hub/publish-local.mjs'
+      - 'tools/hub/cli.mjs'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Full checks on the new main
+        id: checks
+        continue-on-error: true
+        run: npm ci && npm test && npm run validate && npm run build:check
+      - name: Alert and, if checks failed, open a revert PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
+          OK: ${{ steps.checks.outcome }}
+        run: |
+          files=$(git diff --name-only "$BEFORE" "$SHA" | sed 's/^/- `/; s/$/`/')
+          body="Guardrail paths changed on main in $SHA.\n\n$files\n\nFull checks: $OK.\nRollback: \`git revert $SHA\` (or merge the revert PR below if one was opened)."
+          if [ "$OK" != "success" ]; then
+            git config user.name "guardrail-watch"; git config user.email "guardrail-watch@users.noreply.github.com"
+            br="auto-revert/${SHA:0:7}"
+            git checkout -b "$br" && git revert --no-edit "$SHA" && git push origin "$br"
+            url=$(gh pr create --base main --head "$br" --title "[auto-revert] ${SHA:0:7} broke checks on main" --body "Opened by guardrail-watch: full checks failed after $SHA. Merging this restores the previous guardrails.")
+            body="$body\n\nRevert PR: $url"
+          fi
+          printf "%b" "$body" > alert.md
+          gh issue create --title "[hub-alert] guardrails changed in ${SHA:0:7} (checks: $OK)" --body-file alert.md

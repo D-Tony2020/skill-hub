@@ -118,7 +118,7 @@ export function syncUpstream(root, name, fromDir, commit) {
   const previous = up.commit;
   doc.setIn(['upstream', 'commit'], commit);
   doc.setIn(['upstream', 'synced'], new Date().toISOString().slice(0, 10));
-  fs.writeFileSync(hubFile, doc.toString());
+  fs.writeFileSync(hubFile, doc.toString({ lineWidth: 0, flowCollectionPadding: false }));
   // Clean up directories emptied by removals.
   for (const r of removed) {
     let d = path.dirname(path.join(dir, r));

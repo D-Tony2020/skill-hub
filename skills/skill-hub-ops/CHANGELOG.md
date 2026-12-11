@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 - 2026-11-30
+
+- 提交默认可见性改为团队内（namespace-only）
+
 ## 0.2.0 - 2026-11-26
 
 - 接入 Skill 链：入库前要求已对齐的 INTENT.md（skill-intent）和"可分发"的 QA_REPORT.md（skill-qa）；`hub chain` 显示每个 Skill 卡在哪一步、下一步交给谁。

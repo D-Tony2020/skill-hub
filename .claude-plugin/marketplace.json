@@ -83,7 +83,7 @@
       "name": "skill-hub-ops",
       "source": "./skills/skill-hub-ops",
       "description": "运维团队的 Skill Hub（skill-hub 源码仓库 + SkillHub 看板）：新建 Skill 骨架、把存量 Skill 导入仓库、升版本、发版、提交到 SkillHub 并跟进扫描与审批、维护基建套件、同步官方镜像、回滚、下架、处理使用者反馈的 issue、巡检各端版本。用户说\"把这个 skill 放进 Hub / 上架 / 发布 / 发新版 / 升级版本 / 回滚 / 下架 / 套件更新一下 / 同步一下官方 skill-creator / 看看 Hub 上的 issue / 看看各个 skill 走到哪一步了\"，或提到 skill-hub 仓库、SkillHub、技能看板、blacklake-skill-hub 时使用。不用于质检（用 skill-qa）、对齐目标（用 skill-intent）、新人接入（用 hub-starter），也不用于使用者自己安装某个 Skill（用 skillhub-cli）。",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "skills": [
         "."
       ],

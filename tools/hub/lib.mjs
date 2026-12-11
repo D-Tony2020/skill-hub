@@ -362,7 +362,7 @@ export function bumpSkill(skill, part, note, today = new Date().toISOString().sl
   if (skill.versionFile == null || skill.hub?.version != null) {
     const doc = fs.existsSync(hubFile) ? YAML.parseDocument(fs.readFileSync(hubFile, 'utf8')) : new YAML.Document({});
     doc.set('version', next);
-    fs.writeFileSync(hubFile, doc.toString());
+    fs.writeFileSync(hubFile, doc.toString({ lineWidth: 0, flowCollectionPadding: false }));
   }
   const changelog = path.join(skill.dir, 'CHANGELOG.md');
   const entry = `## ${next} - ${today}\n\n- ${note || 'TODO: describe the change'}\n\n`;

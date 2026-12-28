@@ -337,6 +337,12 @@ def im(mid, ts, body, chat="oc_jy", kind="group", name="甲乙丙项目群"):
             "kind": kind, "origin_updated": ts}
 
 
+def voice_day(date: str, *pairs: str) -> str:
+    items = [{"id": i, "time": f"{i[:2]}:{i[2:4]}", "kind": "决定", "scope": "工作", "who": "本人", "to": "", "text": t, "due": "", "due_text": ""}
+             for i, t in zip(pairs[::2], pairs[1::2])]
+    return json.dumps({"format": V.DAY_FORMAT, "date": date, "segments": 1, "latest": "23:00", "items": items}, ensure_ascii=False) + "\n"
+
+
 def card_md(sid: str, day: str, note: str) -> str:
     return (f"---\nid: card-{sid[:8]}-001\ntype: session-card\nvisibility: private\nas_of: {day}T12:00+08:00\nagent: claude-code\n"
             f"session: ev:claude/{sid}\ntime: {day} 10:00–11:00\nproject: unknown\nturns: 1-2\ngenerated_by: rules\n---\n\n# {note}\n")
@@ -516,6 +522,7 @@ class TestCloudCompile(LakeBase):
             "config/aliases.yml": "customers:\n  JY: 甲乙丙\n",
             "claude/cards/2026-12-03-aaaaaaaa.md": card_md(SID, "2026-12-03", "卡一"),
             "claude/cards/2026-12-03-bbbbbbbb.md": card_md(SID, "2026-12-03", "卡二"),
+            "voice/days/2026-12-01.json": voice_day("2026-12-01", "0900-aaaa1111", "补录的旧决定"),
         })
         lake_bare, lake = make_remote("lake-c", seed)
         brain_bare = TMP / "brain-c.git"
@@ -546,6 +553,8 @@ class TestCloudCompile(LakeBase):
         digest = Path(prep["digest"]).read_text(encoding="utf-8")
         self.assertIn("claude/cards/2026-12-03-aaaaaaaa.md", digest)
         self.assertIn("甲乙丙说下周验收", digest)
+        self.assertIn("往日晚到的录音", digest)                              # 往前补录的，也要进编译
+        self.assertIn("ev:voice/2026-12-01/0900-aaaa1111", digest)
         prompt = run("cloud-daily", *common, "--date", "2026-12-03").stdout
         self.assertIn("cloud-finish", prompt)
         self.assertIn("kb --lake", prompt)
@@ -611,6 +620,7 @@ class TestCloudCompile(LakeBase):
         state = json.loads(remote_text(lake_bare, "state/second-brain.json"))
         self.assertIn("2026-12-03", state["compiled"])
         self.assertTrue(state["last_cloud"]["ok"])
+        self.assertEqual(state["voice_seen"], {"2026-12-01": ["0900-aaaa1111"]})
         st = json.loads(run("status", "--lake", str(lake)).stdout)
         self.assertIn("2026-12-03", st["compiled"])
         self.assertFalse((lake / "claude/cards/2026-12-03-aaaaaaaa.md").exists())   # 本地克隆也快进了
@@ -625,7 +635,8 @@ class TestCloudCompile(LakeBase):
                      origin_updated="2026-12-03 16:00")
         sess["items"].append(extra)
         L.overlay_push(other, {"feishu/items/im/2026-12.jsonl": items.encode("utf-8"),
-                               sess_rel: json.dumps(sess, ensure_ascii=False, indent=1).encode("utf-8")})
+                               sess_rel: json.dumps(sess, ensure_ascii=False, indent=1).encode("utf-8"),
+                               "voice/days/2026-12-02.json": voice_day("2026-12-02", "2300-bbbb2222", "定稿以后才整理出来的").encode("utf-8")})
         prep2 = json.loads(run("cloud-prepare", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout)
         self.assertEqual(prep2["mode"], "incremental")
         digest2 = Path(prep2["digest"]).read_text(encoding="utf-8")
@@ -635,6 +646,8 @@ class TestCloudCompile(LakeBase):
         self.assertIn("已在之前的编译里处理过", digest2)
         self.assertIn("新的一轮：解析器上线了", digest2)                      # 会话的新轮次展开
         self.assertIn("更早的已编过", digest2)
+        self.assertIn("2300-bbbb2222", digest2)
+        self.assertNotIn("0900-aaaa1111", digest2)                          # 编过的晚到录音不再列
         self.assertNotIn(first_turn[:30], digest2)                          # 编过的轮次不再展开
         prompt2 = run("cloud-daily", *common, "--date", "2026-12-03", "--mode", "incremental", "--intraday").stdout
         self.assertIn("一个文件都不要改", prompt2)
@@ -1063,6 +1076,24 @@ class TestVoice(LakeBase):
         n = len(seen)
         self.assertEqual((V.run(cfg, ask=ask)["days"], len(seen)), (["2026-12-28"], n))
         self.assertEqual(json.loads(remote_text(bare, "voice/days/2026-12-28.json"))["segments"], 1)
+
+    def test_late_items_cap_and_seen(self):
+        lake = TMP / "voice-late"
+        (lake / V.DAYS_DIR).mkdir(parents=True)
+        for d in ("2026-12-26", "2026-12-27", "2026-12-28", "2026-12-29"):
+            (lake / V.DAYS_DIR / f"{d}.json").write_text(voice_day(d, "0900-aaaa1111", "一", "1000-bbbb2222", "二"), encoding="utf-8")
+        old = V.LATE_MAX
+        self.addCleanup(setattr, V, "LATE_MAX", old)
+        V.LATE_MAX = 2
+        seen = {"2026-12-26": ["0900-aaaa1111"]}
+        late = V.late_items(lake, "2026-12-28", seen)                       # 最早的先给，超过上限的留到下次
+        self.assertEqual({d: [i["text"] for i in v] for d, v in late.items()}, {"2026-12-26": ["二"], "2026-12-27": ["一"]})
+        seen = V.seen_after(lake, "2026-12-28", seen, late)
+        self.assertEqual({d: len(v) for d, v in seen.items()}, {"2026-12-26": 2, "2026-12-27": 1, "2026-12-28": 2})
+        late = V.late_items(lake, "2026-12-28", seen)
+        self.assertEqual({d: [i["text"] for i in v] for d, v in late.items()}, {"2026-12-27": ["二"]})
+        self.assertEqual(V.late_items(lake, "2026-12-28", V.seen_after(lake, "2026-12-28", seen, late)), {})
+        self.assertEqual((V.late_items(None, "2026-12-28", {}), V.late_section({})), ({}, []))
 
     def test_refuses_without_alias_table(self):
         src = TMP / "voice-src2"

@@ -38,6 +38,7 @@ import ledger as K  # noqa: E402
 from sbcommon import (BJ, SB_HOME, FileLock, aliases_file, clean_child_env, emit, find_claude_bin, fmt, iso_min,  # noqa: E402
                       load_aliases, load_config, log_line, mask_secrets, now_bj, path_of, sanitize_for_brain, save_config)
 
+LATE_MAX = 60                           # 一次编译最多给多少条往日晚到的录音
 DAYS_DIR = "voice/days"                 # brain-lake 里每日卡的目录
 TODAY = "me/today.md"                   # 知识仓库里的每日个人上下文，由 render_today() 生成
 DAY_FORMAT = "second-brain/voice-day@1"
@@ -336,6 +337,42 @@ def digest_section(lake: Path | None, date: str, old_ids: set[str] | None = None
         if group:
             lines += ["", f"**{kind}**"] + [line_of(date, i) + ("（个人）" if i["scope"] == "个人" else "") for i in group]
     return lines
+
+
+def late_items(lake: Path | None, date: str, seen: dict[str, list[str]]) -> dict[str, list[dict]]:
+    """date 之前的卡里还没进过编译输入的条目：往前补录的、当天定稿以后才整理出来的、电脑关机后补上的。
+    一次最多 LATE_MAX 条，从最早的开始；剩下的下次编译再给。"""
+    d = Path(lake) / DAYS_DIR if lake else None
+    out, left = {}, LATE_MAX
+    for p in sorted(d.glob("20*.json")) if d and d.is_dir() else []:
+        if p.stem >= date or left <= 0:
+            break
+        old = set(seen.get(p.stem) or [])
+        new = [i for i in (load_day(lake, p.stem) or {}).get("items", []) if i["id"] not in old][:left]
+        if new:
+            out[p.stem] = new
+            left -= len(new)
+    return out
+
+
+def late_section(late: dict[str, list[dict]]) -> list[str]:
+    if not late:
+        return []
+    lines = ["", "### 往日晚到的录音", "", f"这 {sum(map(len, late.values()))} 条是之前几天的录音，整理得晚，还没编译过。"]
+    for day, items in late.items():
+        lines += ["", f"**{day}**"] + [f"{line_of(day, i)}（{i['kind']}{'，个人' if i['scope'] == '个人' else ''}）" for i in items]
+    return lines
+
+
+def seen_after(lake: Path | None, date: str, seen: dict[str, list[str]], late: dict[str, list[dict]]) -> dict[str, list[str]]:
+    """这次编译成功以后，哪些条目算编译过了：之前的、这次列出的晚到条目、当天卡里的全部。"""
+    out = {k: list(v) for k, v in seen.items()}
+    for day, items in late.items():
+        out[day] = sorted({*out.get(day, []), *(i["id"] for i in items)})
+    day = load_day(lake, date)
+    if day:
+        out[date] = sorted({*out.get(date, []), *(i["id"] for i in day["items"])})
+    return dict(sorted(out.items()))
 
 
 def render_today(repo: Path, lake: Path | None, now: datetime) -> bool:

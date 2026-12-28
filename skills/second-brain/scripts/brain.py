@@ -23,6 +23,7 @@
   validate [--all] [--paths ...] [--lake L --brain B]
                                    校验仓库里改动的文件（--all 全部）
   commit [--date D] [--no-push]    删掉已并入的会话卡，提交并推送
+  stale [--on D] [--brain B]       过期扫描：还当现状写、其实可能已经过期的地方
   status [--lake L]                上次运行的结果、编过哪些日期
 本机旧流程（已废弃，保留给没有 brain-lake 的环境）：
   compile [--date D] [--runner auto|claude|none]   claude -p 无人值守编译 / 机械汇总
@@ -50,18 +51,20 @@ from sbcommon import (MASK, PHONE, IDCARD, SB_HOME, SECRET_KV, SECRET_PATTERNS, 
                       aliases_file)
 import guards as G  # noqa: E402
 import lake as L  # noqa: E402
+import ledger as K  # noqa: E402
 import sessions as S  # noqa: E402
 import session_card as C  # noqa: E402
+import voice as V  # noqa: E402
 
 RUNS = SB_HOME / "runs"
 LOGF = SB_HOME / "logs" / "daily.log"
 LOCAL_STATUS = SB_HOME / "status.json"
 COMPILE_MARK = "[second-brain:compile]"
 TYPES = {"index", "now", "project-card", "decisions", "timeline", "evidence-index", "entity", "domain", "playbook",
-         "eval", "journal", "profile", "session-card", "log"}
-EV_RE = re.compile(r"ev:[A-Za-z0-9_\-]+/[^\s，。、；;：:）)\]】`\"'<>|]+")
+         "eval", "journal", "profile", "session-card", "log", "daily-context"}
+EV_RE = re.compile(r"ev:[A-Za-z0-9_\-]+/[^\s，。、；;：:（）)\]】`\"'<>|]+")
 EV_FORMAT = re.compile(r"^ev:(feishu/(im|doc|minutes|calendar|task|approval)/[A-Za-z0-9_\-#@.:]+|granola/[A-Za-z0-9_\-]+|"
-                       r"claude/[0-9A-Za-z\-]{8,}|local/\S+|gitlab/\S+|github/\S+)$")
+                       r"claude/[0-9A-Za-z\-]{8,}|voice/\d{4}-\d{2}-\d{2}/[0-9a-z\-]+|local/\S+|gitlab/\S+|github/\S+)$")
 
 
 def today() -> str:
@@ -355,7 +358,14 @@ def _lake_new(lake: Path | None, sha: str | None) -> dict | None:
         m = re.match(r'^\+\s*"id":\s*"([^"]+)"', line)
         if m:
             turns.add(m.group(1))
-    return {"ids": ids, "containers": conts, "sessions": {Path(n).stem for n in names}, "turns": turns}
+    voice = {}      # 录音卡按天重写：上次编译时已经有的条目，这次只列条数
+    for rel in run("diff", "--name-only", sha, "HEAD", "--", V.DAYS_DIR).stdout.splitlines():
+        old = run("show", f"{sha}:{rel}")
+        try:
+            voice[Path(rel).stem] = {i["id"] for i in json.loads(old.stdout)["items"]} if old.returncode == 0 else set()
+        except (ValueError, KeyError, TypeError):
+            voice[Path(rel).stem] = set()
+    return {"ids": ids, "containers": conts, "sessions": {Path(n).stem for n in names}, "turns": turns, "voice": voice}
 
 
 def compile_mode(date: str, intraday: bool = False, override: str | None = None) -> str:
@@ -387,9 +397,10 @@ def feishu_stale(st: dict, date: str) -> str | None:
     """飞书没跟上时返回一句警告：当天白天超过 90 分钟没同步成功，或者补编往日时最后一次同步早于那天结束。"""
     if not st.get("available"):
         return "飞书湖不可用，这次没有飞书原料"
-    oks = [v.get("last_ok") for k, v in (st.get("sources") or {}).items() if k in ("im", "docs", "minutes") and not v.get("unavailable")]
-    oks = [parse_ts(str(x)) for x in oks if x]
-    oks = [x for x in oks if x]
+    names = {"im": "消息", "docs": "文档", "minutes": "妙记"}
+    by = {names[k]: parse_ts(str(v.get("last_ok") or "")) for k, v in (st.get("sources") or {}).items() if k in names and not v.get("unavailable")}
+    by = {k: v for k, v in by.items() if v}
+    oks = list(by.values())
     if not oks:
         return "飞书从来没有同步成功过"
     last = min(oks)
@@ -397,7 +408,8 @@ def feishu_stale(st: dict, date: str) -> str | None:
     if date == today():
         age = (now - last).total_seconds() / 60
         if 9 <= now.hour < 23 and age > 90:
-            return f"飞书上次同步成功在 {fmt(last)}，已经 {int(age // 60)} 小时 {int(age % 60)} 分钟没同步"
+            late = [k for k, v in by.items() if (now - v).total_seconds() / 60 > 90]
+            return f"飞书{'' if len(late) == len(by) else '、'.join(late)}上次同步成功在 {fmt(last)}，已经 {int(age // 60)} 小时 {int(age % 60)} 分钟没同步"
     elif fmt(last) < f"{(datetime.strptime(date, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')} 00:00":
         return f"飞书最后一次同步在 {fmt(last)}，早于 {date} 结束，这一天的飞书原料可能不全"
     return None
@@ -445,7 +457,9 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
         lines.append("- 无")
     lines += ["", "## 3. Claude 会话（当天有动静的）", ""] + (sess_lines or ["- 无"])
     lines += ["", "## 4. 飞书（当天增量）", ""] + fei_lines
-    lines += ["", "## 5. 仓库现状", ""]
+    lines += ["", "## 5. 录音（本机过滤后的每日卡）", ""] + V.digest_section(L.ACTIVE, date, _voice_seen(new, date))
+    lines += ["", "## 6. 到期和过期（脚本按今天的日期算的）", ""] + K.digest_section(repo, now_bj().date(), mode)
+    lines += ["", "## 7. 仓库现状", ""]
     for p in sorted((repo / "projects").glob("*/card.md")):
         fm = read_frontmatter(p) or {}
         lines.append(f"- projects/{p.parent.name}/card.md · as_of {fm.get('as_of', '?')}")
@@ -464,6 +478,15 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
     (run / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards) + len(lake_cards),
             "sessions": len(sess_ids), "feishu": fei_counts}
+
+
+def _voice_seen(new: dict | None, date: str) -> set[str]:
+    """上次编译时已经有的录音条目：这天的卡没变过，就是全部。"""
+    if new is None:
+        return set()
+    if date in new["voice"]:
+        return new["voice"][date]
+    return {i["id"] for i in (V.load_day(L.ACTIVE, date) or {}).get("items", [])}
 
 
 # ---------------- compile ----------------
@@ -503,6 +526,8 @@ def compile_prompt(cfg: dict, date: str, auto: bool = False, intraday: bool = Fa
     args = cloud_args(cfg) if L.ACTIVE else ""
     vals = {"MARK": COMPILE_MARK, "OWNER": cfg.get("owner") or "仓库主人", "DATE": date, "AS_OF": as_of, "REPO": str(repo).replace("\\", "/"),
             "MODE": MODE_NAMES.get(mode, mode), "LOG": log_path(repo).relative_to(repo).as_posix(),
+            "COMMITMENTS": K.COMMITMENTS, "STATE_FILE": K.STATE, "SLOTS": "、".join(K.SLOTS), "TODAY_FILE": V.TODAY,
+            "STALE": f"{brain_cmd} stale {args}".strip(),
             "NOW_MAX": str(G.NOW_MAX), "TIME": fmt(now_bj()),
             "DIGEST": str(RUNS / date / "digest.md").replace("\\", "/"),
             "KB": f"{py} {_q(path_of(cfg, 'kb_script'))}",
@@ -768,6 +793,9 @@ def _source_for(ev: str, kb, lake) -> G.Source | None:
         sid = rest.split("/")[0]
         rows = lake.execute("SELECT ts, body FROM items WHERE container=?", (sid,)).fetchall()
         segs = [(x["body"] or "", G.parse_day(x["ts"]), True) for x in rows]
+    elif src == "voice":
+        hit = V.find_item(L.ACTIVE, rest)
+        segs = [(f"{hit[1]['text']} {hit[1]['due']} {hit[1]['due_text']}", G.parse_day(hit[0]), True)] if hit else []
     return G.Source(segs) if segs else None
 
 
@@ -779,7 +807,9 @@ def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, er
         if rel.startswith("log/") and rel.endswith(".md"):
             log_added += [l for _, l in G.line_diff(_head_text(repo, rel), (repo / rel).read_text(encoding="utf-8"))[0]]
     log_text = "\n".join(log_added)
-    content = [r for r in changed if G.needs_log(r)]
+    def only_auto(rel):   # now.md 只有脚本生成的到期提醒变了，不算改正文
+        return rel == "now.md" and K.strip_auto(_head_text(repo, rel) or "") == K.strip_auto((repo / rel).read_text(encoding="utf-8"))
+    content = [r for r in changed if G.needs_log(r) and not only_auto(r)]
     gone = [r for r in deleted if G.needs_log(r) and not r.startswith("inbox/")]
     if (content or gone) and not G.log_entries(log_added):
         month = now_bj().strftime("%Y-%m")
@@ -794,16 +824,25 @@ def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, er
             if (repo / rel).exists() and G.card_state_changed(rel, _head_text(repo, rel), (repo / rel).read_text(encoding="utf-8")):
                 errors.append(f"{rel}：项目卡的现状（一句话 / 现在在哪一步 / 已验证到哪一级）改了，但 index.md 没动。"
                               "把 index.md 项目表这一行的「状态」改成新的一句话；状态确实不用改，也把 index.md 的 as_of 改成本轮时间，表示核对过")
+    projects = {p.parent.name for p in (repo / "projects").glob("*/card.md") if not p.parent.name.startswith("_")}
+    for rel, check in ((K.COMMITMENTS, K.commitment_problems), (K.STATE, lambda new, old: K.state_problems(new, old, projects))):
+        if rel in deleted:
+            errors.append(f"{rel}：台账不能删")
+        elif (repo / rel).exists() and (all_files or rel in changed):
+            errors += [f"{rel}：{m}" for m in check((repo / rel).read_text(encoding="utf-8"), _head_text(repo, rel))]
     sources: dict[str, G.Source | None] = {}
     for p in targets:
         rel = p.relative_to(repo).as_posix()
-        if p.suffix != ".md" or rel.startswith(("inbox/", "log/")) or _exempt(rel):
+        if p.suffix != ".md" or rel.startswith(("inbox/", "log/")) or rel in G.AUTO_FILES or _exempt(rel):
             continue
         try:
             text = p.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         old = None if all_files else _head_text(repo, rel)
+        if rel == "now.md":   # 到期提醒是脚本生成的，不算字数；换成空行，后面报的行号不变
+            text = K.blank_auto(text)
+            old = K.blank_auto(old) if old is not None else None
         added, removed, n_old = G.line_diff(old, text)
         if old is not None and removed >= G.CHURN_MIN and removed > G.CHURN_RATIO * n_old and not G.declared(log_text, "大改", rel):
             errors.append(f"{rel}：这一轮删改了 {removed}/{n_old} 行（超过三成）。只改受影响的条目；确实要大改，"
@@ -814,7 +853,18 @@ def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, er
                 errors.append(f"{rel}:{n} {msg}")
         for n, msg in G.level_problems(text, None if all_files else added_nos):
             errors.append(f"{rel}:{n} {msg}")
-        body_len = len(G.body_of(text))
+        if not all_files:
+            errors += [f"{rel}:{n} {msg}" for n, msg in K.upgrade_problems(old, text)]
+            if G.CARD_RE.match(rel):
+                rest = "\n".join(q.read_text(encoding="utf-8") for q in p.parent.glob("*.md") if q != p)
+                lost = K.dropped_evidence(old, text, rest)
+                if lost and not G.declared(log_text, "更正", rel):
+                    errors.append(f"{rel}：删掉了引用 {'、'.join(lost[:3])}{' 等' if len(lost) > 3 else ''}，同项目的 timeline.md 里也没有。"
+                                  f"旧说法带依据挪进 timeline.md；是编译写错的，在本轮日志里加一行「更正：{rel} ……」")
+        for n, line in added:
+            if G.voice_as_fact(line):
+                errors.append(f"{rel}:{n} 依据只有录音，不能标【事实】：转写会听错、认错人，写成【陈述·谁】")
+        body_len = len(G.body_of(K.strip_auto(text)))
         if rel == "now.md":
             if body_len > G.NOW_MAX:
                 errors.append(f"now.md：正文 {body_len} 字，超过上限 {G.NOW_MAX}。把细节下沉到项目卡，now.md 只留一句话和链接")
@@ -864,6 +914,8 @@ def _resolve_ev(cfg: dict, ev: str, kb, lake) -> str | None:
         sid = rest.split("/")[0]
         ok = lake.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
         return None if ok else f"Claude 会话湖里找不到 {ev}"
+    if src == "voice" and L.ACTIVE:
+        return None if V.find_item(L.ACTIVE, rest) else f"brain-lake 的录音卡里找不到 {ev}"
     if src == "local":
         p = Path(os.path.expanduser(rest.split("@")[0]))
         if not p.is_absolute():
@@ -952,8 +1004,12 @@ def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None)
             for ev in sorted(set(x.rstrip(".,") for x in EV_RE.findall(text))):
                 if not EV_FORMAT.match(ev):
                     errors.append(f"{rel}：引用格式不对 {ev}")
-                elif not is_inbox and ev not in registered:
+                elif not is_inbox and rel not in G.AUTO_FILES and ev not in registered:
                     errors.append(f"{rel}：引用 {ev} 没有登记到 evidence/refs.jsonl")
+        if rel in (K.COMMITMENTS, K.STATE):
+            lost = sorted({e for r in K.parse_jsonl(text)[0] for e in (r.get("evidence") or []) if isinstance(e, str)} - set(registered))
+            if lost:
+                errors.append(f"{rel}：引用没有登记到 evidence/refs.jsonl：{'、'.join(lost[:5])}")
         for n, line in enumerate(text.splitlines(), 1):
             for name, pat in deny:
                 if pat.search(line) and MASK not in line:
@@ -1080,7 +1136,7 @@ def mark_compiled_date(date: str, info: dict) -> None:
     save_status(compiled=dict(sorted(done.items())[-60:]))
 
 
-INTRADAY_INPUTS = ("feishu/items", "claude", "exports", "config")   # brain-lake 里算"新原料"的路径
+INTRADAY_INPUTS = ("feishu/items", "claude", "exports", "config", "voice")   # brain-lake 里算"新原料"的路径
 FINAL_AT = (21, 45)   # 北京时间这之后的那次编译算当天定稿
 
 
@@ -1227,6 +1283,12 @@ def cloud_prepare(cfg: dict, date: str | None = None, intraday: bool = False, mo
             **{k: v for k, v in prep.items() if k != "status"}}
 
 
+def refresh_auto(cfg: dict) -> dict:
+    """重算脚本负责的部分：now.md 的到期提醒、每日个人上下文 me/today.md。都按真正的今天算，补编往日也一样。"""
+    repo = brain_repo(cfg)
+    return {"now": K.refresh_now(repo, now_bj().date()), "today": V.render_today(repo, L.ACTIVE, now_bj())}
+
+
 def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True, intraday: bool = False) -> dict:
     """编译会话写完以后：validate → commit 推送知识仓库 → 删掉 brain-lake 里已并入（且之后没被改过）的会话卡，
     把编译状态写进 state/second-brain.json，推回 brain-lake。校验没过不提交、不推，改好再跑一次。"""
@@ -1234,6 +1296,7 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True,
     if not man:
         return {"status": "error", "error": f"没有 {date} 的编译输入，先运行 cloud-daily / cloud-prepare"}
     report = {"date": date, "started": fmt(now_bj()), "steps": {}}
+    refresh_auto(cfg)
     v = validate(cfg)
     (RUNS / date / "validate.json").write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
     report["steps"]["validate"] = {k: v[k] for k in ("ok", "checked", "new_refs")}
@@ -1337,6 +1400,7 @@ def probe_sample(cfg: dict, date: str, n: int = 8) -> dict:
         picked.append({k: v for k, v in c.items() if k not in ("score", "group")})
         if len(picked) >= n:
             break
+    picked += K.probes(repo, now_bj().date())
     out = {"status": "ok", "date": date, "candidates": len(cands), "count": len(picked), "items": picked}
     (RUNS / date).mkdir(parents=True, exist_ok=True)
     (RUNS / date / "probe-sample.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1504,6 +1568,9 @@ def main(argv=None) -> int:
     lake_opts(pr)
     pr.add_argument("--date", default=None)
     pr.add_argument("--file", required=True)
+    sl = sub.add_parser("stale")
+    lake_opts(sl)
+    sl.add_argument("--on", default=None, help="按哪天算（默认今天）")
     k = sub.add_parser("kb")
     lake_opts(k)
     ks = k.add_subparsers(dest="kbcmd", required=True)
@@ -1545,6 +1612,11 @@ def main(argv=None) -> int:
         raise SystemExit(f"{a.cmd} 需要 --lake <brain-lake 路径>")
     cfg = _cloud_cfg(a)
     date = getattr(a, "date", None) or today()
+    if a.cmd == "stale":
+        on = datetime.strptime(a.on, "%Y-%m-%d").date() if a.on else now_bj().date()
+        items = K.stale(Path(a.brain).expanduser() if a.brain else brain_repo(cfg), on)
+        emit({"status": "ok", "on": on.isoformat(), "count": len(items), "items": items})
+        return 0
     if a.cmd == "probe-sample":
         emit(probe_sample(cfg, date, a.n))
         return 0

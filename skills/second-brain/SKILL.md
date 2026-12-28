@@ -1,6 +1,6 @@
 ---
 name: second-brain
-description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务白天每小时读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，增量编译日回顾、更新 now.md 和项目卡，22:20 定稿（复核 + 探针自测），校验（含日志、改动幅度、硬锚点）后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑""我想在 Obsidian 里看第二大脑 / 本机镜像没更新"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
+description: 第二大脑的采集与每日编译（云端模式）：本机会话 hook 把 Claude Code / Cowork 会话和会话卡推到私有仓库 brain-lake，Claude 云端定时任务白天每小时读 brain-lake 里的当天增量（飞书、Claude 会话、会话卡）和 Granola，增量编译日回顾、更新 now.md 和项目卡，22:20 定稿（复核 + 探针自测），校验（含日志、改动幅度、硬锚点）后提交推送知识仓库。用户说"编译一下今天的第二大脑""补跑某天的日回顾""给这个会话写张会话卡""把会话补推到 brain-lake""解析一下 Claude 导出包""查我在 Claude 里聊过的某件事""第二大脑每日编译怎么没跑""我想在 Obsidian 里看第二大脑 / 本机镜像没更新""把我的日常录音接进第二大脑""今天的个人上下文""哪些承诺快到期 / 第二大脑里哪些内容过期了"时使用。不用于查飞书历史（用 feishu-kb），也不用于发布给同事的派生仓库（P2 的 brain-publish）。
 license: Proprietary
 ---
 
@@ -16,6 +16,7 @@ license: Proprietary
 | --- | --- | --- |
 | GitHub Actions（不在本 Skill） | 飞书增量同步进 brain-lake 的 `feishu/` | brain-lake 仓库里的工作流 |
 | 本机 Claude Code / 桌面版 | 会话结束写会话卡，把卡和过滤后的会话推到 brain-lake；会话开始补推漏掉的、拉取知识仓库 | SessionEnd / SessionStart hook |
+| 本机计划任务（可选） | 整理随身录音的转写，把每日卡推到 brain-lake | `voice.py run`（见「随身录音」） |
 | 本机计划任务（可选） | 知识仓库的只读镜像，给人用 Obsidian 看；inbox/manual 里写的笔记推回去 | `mirror.py sync`（见「本机只读镜像」） |
 | Claude 云端定时任务（北京时间 09:20–22:20 每小时） | 克隆知识仓库、brain-lake、skill-hub，会话本身就是编译器；白天有新原料就增量编当天，22:20 那次定稿 | `brain.py cloud-daily --intraday` → 照提示词编译 → `brain.py cloud-finish --intraday` |
 
@@ -28,6 +29,7 @@ feishu/md/                              飞书文档的 Markdown（编译时可 
 claude/sessions/<YYYY-MM>/<sid>.md      过滤后的 Claude 会话（人读）
 claude/sessions/<YYYY-MM>/<sid>.json    同一会话的结构化数据，用来重建会话湖
 claude/cards/<日期>-<sid8>.md           还没编译的会话卡
+voice/days/<日期>.json                  随身录音的每日卡（本机过滤后的，编译后不删）
 exports/claude-ai/                      claude.ai 导出包（zip 或解压目录）
 config/aliases.yml                      客户真名 → 代号
 state/second-brain.json                 编译状态：编过哪些日期、上次结果、owner、since
@@ -76,6 +78,24 @@ state/probes/<日期>.json                定稿时的探针自测结果
 - 推送方式：在 `origin/main` 的树上叠加队列里的文件生成一个提交直接推送，不动克隆的工作区和暂存区；被拒（别人先推了）就重拉再叠，不会卡在冲突里。推完克隆能快进就快进。
 - 离线、没配置克隆、被另一个进程占着：文件留在 `~/.second-brain/outbox/`，下一次 hook 或 `session_card.py push` 再推。日志 `~/.second-brain/logs/lake-push.log`。
 
+## 随身录音
+
+录音 App「饭耳」（全天录音的手表 App）把每天的转写写进 iCloud 云盘的 `记录/年/月/日/`，Windows 上装 iCloud 后同步到本机，`voice.py` 从那里读。App 自己的 `记录/README.md` 写了格式。
+
+- 先看目录：`python $S/voice.py scan [--dir <记录文件夹>]`，只数每天有几场对话、多少字，不发给模型。`--dir` 默认是 iCloud 云盘里饭耳的「记录」。
+- 安装：`python $S/voice.py install [--dir <记录文件夹>] [--since 日期] [--interval 60]`，注册计划任务 `SecondBrainVoice`。`--since` 默认今天，往前补要用户点头（会花额度）。先 `run --dry-run` 看一次整理结果再装。
+- 只打开「M月D日 饭耳记录.json」里的对话。音频、健康、足迹、微信消息文件一律不打开。
+- 数据边界：完整转写不出 iCloud 文件夹，不另存副本；转写文字会发给 Anthropic 做过滤；推上去的只有「安排、承诺、决定、工作」短句，已去密钥、换代号。
+- 一场对话结束 10 分钟后才处理；同一天的小对话拼在一起问一次模型；某一份失败不影响别的，下次再试；连续 3 次失败弹通知。App 里删掉或重新切分的对话，卡里跟着去掉。App 升级了格式（`schema_version` 变了）会在结果的 `unreadable` 里报出来。
+- 编译怎么用：编译输入「录音」一节列出条目；收尾时脚本生成知识仓库的 `me/today.md`。
+- 排错：`voice.py status`，日志 `~/.second-brain/logs/voice.log`（没有转写内容）。
+
+## 台账与过期
+
+- `me/commitments.jsonl`（承诺）和 `state.jsonl`（现状）由编译 Agent 写，格式见编译提示词；到期、逾期、过期全部由 `ledger.py` 按日期算。
+- `python $S/brain.py stale --brain <知识仓库> [--on 日期]`：列出还当现状写、日期却已经过去的地方。行末写「（复核 MM-DD：……）」的 7 天内不再列。
+- now.md 里 `auto:due` 标记之间、`me/today.md` 整个文件由 `cloud-finish` 重算，不要手改。
+
 ## 本机只读镜像（给人用 Obsidian 看）
 
 让 Dean 自己也成为一个消费者：在本机放一份知识仓库的只读镜像，用 Obsidian（或任何 Markdown 编辑器）当库打开，随时看到最新的编译结果。
@@ -112,6 +132,9 @@ frontmatter（id 全库唯一、type、visibility、as_of；会话卡另查 agen
 - **标记白名单**：【事实】【陈述·谁】【判断】【建议·Agent】【未知】【未知·冲突】；【判断·Agent】【陈述】（没写谁）【推断】之类不通过。
 - **进展分级**：「已验证到哪一级」表格第一列只能是 已产出 / 测试环境验证 / 客户在用 / 已验收 / 客户反馈（不计级）。
 - **体积**：now.md 正文超过 5000 字不通过（3500 起警告）；日回顾超过 12000 字警告。
+- **台账**：承诺不能删行、关掉要写依据；同一个状态键只有一条现行值，旧值不能改写。
+- **不抬高可信度**：没有新依据，不能把【陈述】【建议】【未知】改成【事实】；依据只有录音的不能标【事实】。
+- **引用不凭空消失**：项目卡删掉的引用要能在同项目其他文件里找到，或在日志写「更正：路径 ……」。
 - **硬锚点**：带【事实】【陈述】的行，日期、金额、百分比要能在它引用的原文里找到（飞书消息看同一天前后 5 条；原文里的"下周一""明天"按原文日期换算，中文数字、百分之、万统一后比对）；版本号和其他数字对不上给警告；引用里有离线核验不了的来源整行不查。
 
 ## 手动编译（桌面端会话）

@@ -147,6 +147,8 @@ def log_line(path: Path, msg: str) -> None:
 
 def emit(obj) -> None:
     """stdout 只输出一个 JSON（和 feishu-kb 的约定一致）。"""
+    if sys.stdout is None:   # 计划任务用 pythonw 跑，没有标准输出
+        return
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(obj, ensure_ascii=False, indent=1))
 

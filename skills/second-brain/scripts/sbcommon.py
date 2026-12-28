@@ -91,6 +91,10 @@ DEFAULTS = {
     "compile_timeout_min": 40,
     "claude_bin": "",                       # 空 = 自动找 ~/.local/bin/claude(.exe) 或 PATH
     "push": True,
+    "voice_dir": "",                        # 录音 App 的「记录」文件夹（voice.py install 写入），空 = 没接入
+    "voice_since": "",                      # 只处理这天以后的录音
+    "voice_model": "sonnet",                # 过滤转写用的模型
+    "voice_proxy": "",                      # 计划任务里 claude 和 git 走的代理
     "mirrors": [],                          # 本机只读镜像（mirror.py install 写入）：给人用 Obsidian 看
 }
 

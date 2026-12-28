@@ -9,8 +9,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
+from datetime import date as Date, datetime, timedelta
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="sb-test-"))
@@ -38,6 +40,8 @@ import sessions as S  # noqa: E402
 import session_card as C  # noqa: E402
 import brain as B  # noqa: E402
 import publish as P  # noqa: E402
+import ledger as K  # noqa: E402
+import voice as V  # noqa: E402
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -835,11 +839,239 @@ class TestValidateGuards(Base):
         self.log("改动：now.md")
         self.assertIn("超过上限", self.errors())
 
+    def test_ledgers_voice_and_lost_evidence(self):
+        card = self.repo / "projects/jy/card.md"
+        card.write_text(card.read_text(encoding="utf-8") + "- 【陈述·张三】已排三次 ← ev:claude/abcdefgh\n", encoding="utf-8")
+        ref = {"ev": "ev:claude/abcdefgh", "source": "claude", "kind": "session", "note": "x", "visibility": "private"}
+        (self.repo / "evidence/refs.jsonl").write_text(json.dumps(ref) + "\n", encoding="utf-8")
+        sh("-C", str(self.repo), "add", "-A")
+        sh("-C", str(self.repo), "commit", "-q", "-m", "seed")
+        card.write_text(card.read_text(encoding="utf-8").replace("- 【陈述·张三】已排三次 ← ev:claude/abcdefgh\n", "- 【事实】客户要报告 ← ev:voice/2026-12-28/1432-abcd1234\n"), encoding="utf-8")
+        (self.repo / "me").mkdir(exist_ok=True)
+        (self.repo / K.COMMITMENTS).write_text(json.dumps({"id": "c-1", "owner": "Dean", "what": "x", "status": "open",
+                                                           "evidence": ["ev:claude/zzzzzzzz"], "updated": "2026-12-28"}) + "\n", encoding="utf-8")
+        self.log("改动：projects/jy/card.md、me/commitments.jsonl")
+        e = self.errors()
+        self.assertIn("依据只有录音", e)
+        self.assertIn("删掉了引用 ev:claude/abcdefgh", e)
+        self.assertIn("me/commitments.jsonl：引用没有登记", e)
+        (self.repo / "projects/jy/timeline.md").write_text("---\nid: tl-jy\ntype: timeline\nvisibility: private\nas_of: 2026-12-28T10:00+08:00\n---\n\n"
+                                                           "- 【陈述·张三】已排三次 ← ev:claude/abcdefgh（12-28 被取代）\n", encoding="utf-8")
+        self.assertNotIn("删掉了引用", self.errors())
+
+    def test_auto_parts_need_no_log(self):
+        (self.repo / "me").mkdir(exist_ok=True)
+        ref = {"ev": "ev:claude/abcdefgh", "source": "claude", "kind": "session", "note": "x", "visibility": "private"}
+        (self.repo / "evidence/refs.jsonl").write_text(json.dumps(ref) + "\n", encoding="utf-8")
+        (self.repo / K.COMMITMENTS).write_text(json.dumps({"id": "c-1", "owner": "Dean", "what": "发报告", "status": "open", "due": "2026-12-01",
+                                                           "evidence": ["ev:claude/abcdefgh"], "updated": "2026-12-28"}, ensure_ascii=False) + "\n", encoding="utf-8")
+        sh("-C", str(self.repo), "add", "-A")
+        sh("-C", str(self.repo), "commit", "-q", "-m", "seed")
+        self.assertEqual(B.refresh_auto(self.cfg), {"now": True, "today": True})
+        self.assertTrue(B.validate(self.cfg)["ok"], self.errors())                                # 只有脚本生成的部分变了，不要日志
+
     def test_mechanical_journal_writes_log(self):
         B.prepare(self.cfg, "2026-12-03")
         B.mechanical_journal(self.cfg, "2026-12-03", "测试")
         self.assertTrue(list((self.repo / "log").glob("*.md")))
         self.assertTrue(B.validate(self.cfg)["ok"], self.errors())
+
+
+class TestLedger(unittest.TestCase):
+    TODAY = Date(2026, 12, 28)
+
+    def rows(self, *rs):
+        return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rs)
+
+    def c(self, i="c-1", **kw):
+        return {"id": i, "owner": "Dean", "to": "张三", "what": "发报告", "status": "open", "evidence": ["ev:claude/abcdefgh"],
+                "updated": "2026-12-28", **kw}
+
+    def test_commitments(self):
+        self.assertEqual(K.commitment_problems(self.rows(self.c(due="2026-12-30"))), [])
+        e = "\n".join(K.commitment_problems(self.rows(self.c(due="下周三"), self.c(), self.c("c-2", status="done")), self.rows(self.c("c-9"))))
+        for w in ("due 写成", "重复", "closed_by", "少了 c-9"):
+            self.assertIn(w, e)
+
+    def test_state_one_current_value_and_history_kept(self):
+        a = {"key": "jy/阶段", "value": "驻场", "valid_from": "2026-12-07", "evidence": ["ev:claude/abcdefgh"]}
+        b = {**a, "value": "验收", "valid_from": "2026-12-20"}
+        self.assertIn("两条现行值", "".join(K.state_problems(self.rows(a, b), self.rows(a), {"jy"})))
+        closed = {**a, "valid_to": "2026-12-20", "superseded_by": "ev:claude/abcdefgh"}
+        self.assertEqual(K.state_problems(self.rows(closed, b), self.rows(a), {"jy"}), [])
+        self.assertIn("改写或删掉", "".join(K.state_problems(self.rows(b), self.rows(a), {"jy"})))
+        self.assertIn("没有项目", "".join(K.state_problems(self.rows(a), None, {"other"})))
+
+    def test_no_upgrade_without_new_evidence(self):
+        old = "- 【陈述·张三 12-01】排产员已独立排产三次 ← ev:feishu/im/om_1\n"
+        self.assertTrue(K.upgrade_problems(old, "- 【事实】排产员已独立排产三次 ← ev:feishu/im/om_1\n"))
+        self.assertEqual(K.upgrade_problems(old, "- 【事实】排产员已独立排产三次 ← ev:feishu/im/om_2\n"), [])
+
+    def test_past_plans(self):
+        self.assertEqual(K.past_plans("- XX：确认账号并签合同（12-09 前）", self.TODAY), [Date(2026, 12, 9)])
+        self.assertEqual(K.past_plans("- 找李四，复查：12-05。", self.TODAY), [Date(2026, 12, 5)])
+        self.assertEqual(K.past_plans("- 【陈述·张三 12-01】客户满意", self.TODAY), [])        # 说话的日期不算
+        self.assertEqual(K.past_plans("- 01-05 前交付", self.TODAY), [])                          # 跨年：明年 1 月还没到
+        self.assertEqual(K.past_plans("- 件和计划 12-08 的数据版本", self.TODAY), [])              # "计划"后面没有"在 / 到"，说的不是期限
+        self.assertTrue(K._reviewed_lately("- 12-09 前签合同（复核 12-27：没有新消息，找李四）", self.TODAY))
+        self.assertFalse(K._reviewed_lately("- 12-09 前签合同（复核 12-15：没有新消息，找李四）", self.TODAY))
+
+    def test_due_block_is_idempotent(self):
+        repo = TMP / "ledger-now"
+        (repo / "me").mkdir(parents=True, exist_ok=True)
+        (repo / "now.md").write_text("---\nid: now\n---\n\n# now\n\n## 本周焦点\n- 甲\n", encoding="utf-8")
+        self.assertFalse(K.refresh_now(repo, self.TODAY))                                          # 没台账不动
+        (repo / K.COMMITMENTS).write_text(self.rows(self.c(due="2026-12-25"), self.c("c-2", due="2026-12-28"), self.c("c-3")), encoding="utf-8")
+        self.assertTrue(K.refresh_now(repo, self.TODAY))
+        text = (repo / "now.md").read_text(encoding="utf-8")
+        self.assertIn("逾期 3 天", text)
+        self.assertIn("今天到期", text)
+        self.assertIn("1 条没说日期", text)
+        self.assertLess(text.index("到期提醒"), text.index("本周焦点"))
+        self.assertFalse(K.refresh_now(repo, self.TODAY))
+        self.assertNotIn("到期提醒", K.strip_auto(text))
+
+
+    def test_card_behind_journal(self):
+        repo = TMP / "ledger-behind"
+        for rel, text in (("projects/jy/card.md", "---\nid: p\nstatus: active\ncustomer: JY\nas_of: 2026-12-22T10:00+08:00\n---\n\n## 一句话\n甲\n"),
+                          ("journal/2026/12/2026-12-25.md", "---\nid: j\n---\n- JY 排产暂停\n"),
+                          ("journal/2026/12/2026-12-26.md", "---\nid: j2\n---\n- JYX 无关\n")):
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text, encoding="utf-8")
+        self.assertIn("12-25 的日回顾提到 JY，这张卡停在 12-22", "".join(x["why"] for x in K.stale(repo, self.TODAY)))
+
+    def test_bookkeeping_dates_are_not_anchors(self):
+        src = [G.Source([("12-07 上线", Date(2026, 12, 4))])]
+        for line in ("【事实】12-07 上线（复核 12-28：没有新消息，找李四）", "【事实】12-07 上线（12-20 被取代：改期）"):
+            self.assertEqual(G.anchor_problems(line, src)[0], [])
+        self.assertTrue(G.anchor_problems("【事实】12-09 上线（复核 12-28：没有新消息）", src)[0])
+
+
+class TestVoice(LakeBase):
+    WHEN = datetime(2026, 12, 28, 14, 32, tzinfo=sbcommon.BJ)   # 周一
+
+    def item(self, src, **kw):
+        raw = {"kind": "承诺", "scope": "工作", "who": "本人", "to": "张三", "text": "把测试报告发给对方", "due": "", "due_text": "", **kw}
+        return V.clean_item(raw, self.WHEN, V._bare(src), [("甲乙丙", "JY")])
+
+    def record(self, root, day, convs, tail=""):
+        """按饭耳的真实结构写一天的记录。convs: [(开始, 结束, [(时刻, 说话人, 是本人, 文字, 其他字段)])]"""
+        y, m, d = day.split("-")
+        at = lambda t: f"{day}T{t}:00.000+08:00"
+        folder = root / y / m / d
+        folder.mkdir(parents=True, exist_ok=True)
+        cs = [{"id": f"{day}-{a}", "start": at(a), "end": at(b), "title": "一场对话",
+               "sentences": [{"id": str(n), "start": at(t), "end": at(t), "speakerName": w, "isMe": me, "text": x, **kw}
+                             for n, (t, w, me, x, kw) in enumerate(ss)]} for a, b, ss in convs]
+        (folder / f"{int(m)}月{int(d)}日 饭耳记录{tail}.json").write_text(
+            json.dumps({"schema_version": 2, "day": {"conversations": cs}}, ensure_ascii=False), encoding="utf-8")
+        return folder
+
+    def test_conversations_reads_only_the_record_file(self):
+        root = TMP / "voice-read"
+        f = self.record(root, "2026-12-28", [("14:32", "14:40", [
+            ("14:32", "小王", True, "第一句", {}), ("14:32", "小王", True, "第二句", {}), ("14:33", "老李", False, "好", {"speakerInferred": True}),
+            ("14:34", "老李", False, "嗯嗯嗯嗯", {"asrLoop": True})])])
+        for n in ("12月28日 健康.json", "12月28日 微信消息.json", "12月28日 足迹.json"):
+            (f / n).write_text("{坏的 JSON：打开了就会报错", encoding="utf-8")
+        convs, bad = V.conversations(root)
+        self.assertEqual(bad, [])
+        self.assertEqual(convs[0]["lines"], ["[14:32] 本人：第一句 第二句", "[14:33] 老李（推测）：好"])
+        self.assertEqual(V.conversations(root, "2026-12-29")[0], [])
+        (f / "x 饭耳记录.json").write_text('{"schema_version": 3}', encoding="utf-8")
+        self.assertIn("schema_version", V.conversations(root)[1][0])                              # 格式升级了要报出来，不能悄悄漏
+
+    def test_jobs_and_chunks(self):
+        c = lambda h, n, d=28: {"start": datetime(2026, 12, d, h, tzinfo=sbcommon.BJ), "chars": n}
+        self.assertEqual([len(j) for j in V.jobs([c(9, 10), c(10, 10), c(11, 99), c(12, 10), c(9, 10, 29)], 50)], [2, 1, 1, 1])
+        self.assertEqual("".join(V.chunks("字" * 70000)), "字" * 70000)
+
+    def test_clean_item(self):
+        src = "那我下周三把测试报告发给你 甲乙丙那边也要"
+        self.assertEqual(self.item(src, due="2027-01-06", due_text="下周三")[0]["due"], "2027-01-06")
+        bad = self.item(src, due="2026-12-31", due_text="下周三")[0]
+        self.assertEqual((bad["due"], bad["due_text"]), ("", "下周三"))                              # 算错的日期不要，留说法
+        self.assertEqual(self.item(src, due="2026-12-29", due_text="明天")[0]["due"], "")            # 转写里没说过"明天"
+        self.assertEqual(self.item(src, text="甲乙丙的报告要补数据")[0]["text"], "JY的报告要补数据")
+        self.assertEqual(self.item(src, scope="个人", kind="工作")[1], "私人")
+        self.assertIn("没有上传", self.item(src, scope="个人", kind="安排", text="周五去医院复查")[0]["text"])
+        long = "这是一段很长很长的原话逐字逐句地照抄下来完全没有改写过一个字"
+        self.assertEqual(self.item(long, text=long)[1], "照抄")
+        self.assertEqual(self.item(src, kind="闲聊")[1], "格式")
+
+    def test_run_end_to_end(self):
+        bare, clone = make_remote("lake-voice", {"config/aliases.yml": "customers:\n  JY: 甲乙丙\n"})
+        src = TMP / "voice-src"
+        secret = "这句私房话绝对不能离开这台电脑"
+        say = lambda t: [(t, "小王", True, f"{secret} 甲乙丙周三要报告", {})]
+        self.record(src, "2026-12-01", [("09:00", "09:10", say("09:00"))])
+        big = [("14:32", "14:40", say("14:32")), ("16:00", "16:10", say("16:00"))]
+        self.record(src, "2026-12-28", big)
+        cfg = isolated_cfg("voice", voice_dir=str(src), voice_since="2026-12-28", brain_lake=str(clone))
+        os.environ.pop("BRAIN_ALIASES", None)
+        self.addCleanup(os.environ.pop, "BRAIN_ALIASES", None)
+        shutil.rmtree(V.HOME, ignore_errors=True)
+        old_now, old_chunk = V.now_bj, V.CHUNK
+        self.addCleanup(setattr, V, "now_bj", old_now)
+        self.addCleanup(setattr, V, "CHUNK", old_chunk)
+        self.addCleanup(setattr, V.jobs, "__defaults__", V.jobs.__defaults__)
+        V.jobs.__defaults__ = (40,)                                                                  # 每场单独问一次
+        V.now_bj = lambda: datetime(2026, 12, 28, 16, 5, tzinfo=sbcommon.BJ)
+        seen = []
+
+        def ask(c, prompt):
+            seen.append(prompt)
+            if len(seen) == 2:
+                raise RuntimeError("额度用完")
+            return [{"at": "16:00" if "16:00" in prompt.split("<转写>")[1] else "14:32", "kind": "承诺", "scope": "工作", "who": "本人",
+                     "to": "甲乙丙", "text": "交一份报告", "due": "2026-12-30", "due_text": "周三"}]
+        r0 = V.run(cfg, ask=ask)
+        self.assertEqual((r0["status"], r0["processed"], r0["waiting"]), ("ok", 1, 1))              # 16 点那场还没说完，先不处理
+        V.now_bj = lambda: datetime(2026, 12, 28, 18, 0, tzinfo=sbcommon.BJ)
+        r1 = V.run(cfg, ask=ask)
+        self.assertEqual((r1["status"], r1["processed"], r1["waiting"]), ("error", 0, 1))
+        r2 = V.run(cfg, ask=ask)                                                                    # 失败的那场下次补上，成功的不重跑
+        self.assertEqual((r2["status"], r2["processed"], len(seen)), ("ok", 1, 3))
+        self.assertEqual(V.run(cfg, ask=ask)["processed"], 0)
+        self.assertEqual(list(remote_files(bare, "voice")), ["voice/days/2026-12-28.json"])       # 12-01 早于 since
+        pushed = remote_text(bare, "voice/days/2026-12-28.json")
+        self.assertNotIn(secret, pushed)
+        self.assertNotIn("甲乙丙", pushed)
+        self.assertNotIn(secret, json.dumps(r2, ensure_ascii=False) + V.LOG.read_text(encoding="utf-8"))
+        day = V.load_day(clone, "2026-12-28")
+        self.assertEqual((day["segments"], len(day["items"]), day["items"][0]["due"]), (2, 2, "2026-12-30"))
+        # 云端那一半：编译输入只展开新的条目，每日上下文可重复生成
+        first = day["items"][0]["id"]
+        d = "\n".join(V.digest_section(clone, "2026-12-28", {first}))
+        self.assertNotIn(first, d)
+        self.assertIn(day["items"][1]["id"], d)
+        self.assertIn("没有录音卡", "\n".join(V.digest_section(clone, "2026-12-27")))
+        self.assertIn("还没有接入", V.digest_section(None, "2026-12-28")[0])
+        repo = TMP / "voice-brain"
+        repo.mkdir(exist_ok=True)
+        self.assertTrue(V.render_today(repo, clone, self.WHEN))
+        self.assertFalse(V.render_today(repo, clone, self.WHEN + timedelta(hours=1)))
+        t = (repo / V.TODAY).read_text(encoding="utf-8")
+        self.assertIn("交一份报告", t)
+        self.assertIn("visibility: private", t)
+        self.assertTrue(B.EV_FORMAT.match(V.ev_of("2026-12-28", day["items"][0])))
+        self.assertEqual(V.find_item(clone, f"2026-12-28/{first}")[1]["id"], first)
+
+        # App 里删掉一场：卡里跟着去掉，也不再问模型
+        self.record(src, "2026-12-28", big[:1])
+        n = len(seen)
+        self.assertEqual((V.run(cfg, ask=ask)["days"], len(seen)), (["2026-12-28"], n))
+        self.assertEqual(json.loads(remote_text(bare, "voice/days/2026-12-28.json"))["segments"], 1)
+
+    def test_refuses_without_alias_table(self):
+        src = TMP / "voice-src2"
+        src.mkdir(exist_ok=True)
+        _, clone = make_remote("lake-voice2", {"README.md": "x\n"})
+        old = os.environ.pop("BRAIN_ALIASES", None)
+        self.addCleanup(lambda: old and os.environ.update(BRAIN_ALIASES=old))
+        r = V.run(isolated_cfg("voice2", voice_dir=str(src), brain_lake=str(clone), brain_repo=""), ask=lambda c, p: [])
+        self.assertIn("对照表", r["error"])
 
 
 class TestPublish(unittest.TestCase):

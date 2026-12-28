@@ -20,6 +20,7 @@ LEVELS = ("已产出", "测试环境验证", "客户在用", "已验收", "客�
 LOG_MODES = ("增量", "定稿", "治理", "手动", "补编", "机械")
 LOG_HEAD = re.compile(r"^## \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] (" + "|".join(LOG_MODES) + r") \| \S")
 NOW_WARN, NOW_MAX = 3500, 5000       # now.md 正文字数：超过 WARN 给警告，超过 MAX 不让提交
+AUTO_FILES = ("me/today.md",)          # 整个由脚本生成的文件：不要日志、不查改动幅度和引用登记
 JOURNAL_WARN = 12000                 # 日回顾正文字数，超过给警告
 CHURN_RATIO, CHURN_MIN = 0.3, 8      # 一轮删改超过三成且至少 8 行，要在日志里声明「大改」
 
@@ -122,9 +123,15 @@ def needs_log(rel: str) -> bool:
     name = rel.rsplit("/", 1)[-1].lower()
     if rel.startswith(("inbox/", "log/", ".brain/", ".github/", "projects/_template/")):
         return False
-    if name in ("readme.md", "agents.md", "claude.md") or name.startswith("."):
+    if rel in AUTO_FILES or name in ("readme.md", "agents.md", "claude.md") or name.startswith("."):
         return False
     return rel.endswith((".md", ".jsonl", ".yml", ".yaml"))
+
+
+def voice_as_fact(line: str) -> bool:
+    """依据只有录音，却标成了【事实】：转写会听错、认错人，只能算陈述。"""
+    evs = re.findall(r"ev:([A-Za-z0-9_\-]+)/", line)
+    return "【事实】" in line and bool(evs) and set(evs) == {"voice"}
 
 
 def log_entries(added_log_lines: list[str]) -> list[str]:
@@ -235,6 +242,9 @@ def relative_dates(text: str, base: Date, whole_week: bool = True) -> set[tuple[
     return out
 
 
+# 编译自己加的记账日期（哪天复核的、哪天被取代的），原文里本来就没有，不核
+BOOKKEEPING = re.compile(r"（复核 [^）]*）|(?:20\d{2}-)?\d{1,2}-\d{1,2}(?= ?(?:被取代|闭环|裁定))")
+
 STRIP = [re.compile(p) for p in (
     r"ev:[A-Za-z0-9_\-]+/\S+",                 # 证据引用
     r"https?://\S+",                           # 链接
@@ -253,6 +263,7 @@ NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)(?![A-Za-z0-9_])")
 
 def anchors(line: str) -> dict:
     """一行结论里的硬锚点：日期（含标记里的日期）、金额 / 百分比、版本号、其他两位以上的数字。"""
+    line = BOOKKEEPING.sub(" ", line)
     marks = " ".join(MARK_RE.findall(line))
     text = line
     for pat in STRIP:

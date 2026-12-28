@@ -30,9 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sbcommon import IDCARD, PHONE, SECRET_KV, SECRET_PATTERNS, SECRET_ZH, emit, fmt, now_bj, yaml_file, yaml_load  # noqa: E402
 
 FM_RE = re.compile(r"^---\s*\n([\s\S]*?)\n---\s*(\n|$)")
-EV_RE = re.compile(r"ev:[A-Za-z0-9_\-]+/[^\s，。、；;：:）)\]】`\"'<>|]+")
+EV_RE = re.compile(r"ev:[A-Za-z0-9_\-]+/[^\s，。、；;：:（）)\]】`\"'<>|]+")
 PRIVATE_BLOCK = re.compile(r"[ \t]*<!-- private -->[\s\S]*?<!-- /private -->[ \t]*\n?")
-INTERNAL_PREFIXES = ("ev:claude/", "ev:local/", "ev:granola/")
+INTERNAL_PREFIXES = ("ev:claude/", "ev:local/", "ev:granola/", "ev:voice/")
 INTERNAL_MARK = "〔内部依据〕"
 ALWAYS_SKIP = ["README.md", "CLAUDE.md", "AGENTS.md", ".brain/**", "inbox/**", "journal/**", "now.md",
                "me/people.md", "evidence/**", "projects/_template/**"]

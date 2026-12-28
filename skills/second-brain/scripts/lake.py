@@ -7,6 +7,7 @@ brain-lake 是一个私有 git 仓库，目录约定：
   claude/sessions/<YYYY-MM>/<sid>.json    同一个会话的结构化数据，用来重建会话湖
   claude/cards/<日期>-<sid8>.md           还没编译的会话卡（编译并入后由 cloud-finish 删除）
   exports/claude-ai/                      claude.ai 导出包（zip 或解压目录）
+  voice/days/<日期>.json                  录音的每日卡：本机过滤后的安排、承诺、决定、工作（见 voice.py），不删
   config/aliases.yml                      客户真名 → 代号
   state/second-brain.json                 每日编译的运行状态（编过哪些日期、上次结果）
 
@@ -590,7 +591,8 @@ def flush(cfg: dict, rounds: int = 3) -> dict:
             snap = {rel: p.read_bytes() for rel, p in files.items()}
             n_cards = sum(1 for r in snap if r.startswith(CARDS_DIR + "/"))
             n_sess = len({r.rsplit(".", 1)[0] for r in snap if r.startswith(SESSIONS_DIR + "/")})
-            msg = f"claude: {n_sess} 个会话、{n_cards} 张会话卡（本机 {fmt(now_bj())}）\n\nPushed-By: second-brain\n"
+            n_voice = sum(1 for r in snap if r.startswith("voice/"))
+            msg = f"claude: {n_sess} 个会话、{n_cards} 张会话卡{f'、{n_voice} 天录音卡' if n_voice else ''}（本机 {fmt(now_bj())}）\n\nPushed-By: second-brain\n"
             res = overlay_push(clone, snap, message=msg, branch=cfg.get("lake_branch") or "main")
             if res.get("status") != "ok":
                 out = {"status": "queued", "error": res.get("error"), "queued": len(files)}

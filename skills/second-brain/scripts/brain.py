@@ -387,7 +387,8 @@ def sync_note(r: dict) -> str:
     if st == "fresh":
         return f"{r.get('last_sync')} 刚同步过，没有再触发"
     if st == "synced":
-        return f"这次运行开头触发，等了 {r.get('waited')} 秒，{r.get('last_sync')} 同步完"
+        return f"这次运行开头触发，等了 {r.get('waited')} 秒，{r.get('last_sync')} 同步完" + (
+            "" if r.get("checked_out", True) else "。⚠ 但 brain-lake 的检出没跟上远端，这次编不到刚同步的内容")
     if st == "timeout":
         return f"触发后等了 {r.get('waited')} 秒还没同步完，这次用的是 {r.get('last_sync') or '更早'} 的数据"
     return f"触发失败（{r.get('error')}），这次用的是 {r.get('last_sync') or '更早'} 的数据"

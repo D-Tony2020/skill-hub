@@ -713,6 +713,31 @@ class TestCloudCompile(LakeBase):
         r = L.trigger_sync(lake, wait=2, poll=0.3)
         self.assertEqual(r["status"], "fresh")                            # 刚同步过：不触发
 
+    def test_checkout_follows_remote_on_cloud_branches(self):
+        """云端检出的是 claude/ 分支或游离提交：同步完也要快进，不然编译晚一小时。"""
+        bare, lake = make_remote("lake-ff", {"feishu/state.json": "{}\n"})
+        other = clone_of(bare, "lake-ff-actions")
+        for i, where in enumerate((("checkout", "-q", "-b", "claude/run-1"), ("checkout", "-q", "--detach"), ("checkout", "-q", "main"))):
+            sh("-C", str(lake), *where)
+            (other / "feishu/state.json").write_text(json.dumps({"n": i}), encoding="utf-8")
+            sh("-C", str(other), "commit", "-qam", f"sync {i}")
+            sh("-C", str(other), "push", "-q", "origin", "main")
+            L.fetch(lake, "main")
+            self.assertTrue(L.ff_checkout(lake, "main"), where)
+            self.assertEqual(json.loads((lake / "feishu/state.json").read_text(encoding="utf-8")), {"n": i})
+        sh("-C", str(lake), "checkout", "-q", "-b", "feature/x", "HEAD~1")   # 人在别的分支上干活：不动
+        self.assertFalse(L.ff_checkout(lake, "main"))
+        self.assertIn("没跟上", B.sync_note({"status": "synced", "waited": 1, "last_sync": "x", "checked_out": False}))
+        self.assertNotIn("没跟上", B.sync_note({"status": "synced", "waited": 1, "last_sync": "x", "checked_out": True}))
+
+    def test_emit_without_stdout(self):
+        old = sys.stdout
+        try:
+            sys.stdout = None
+            sbcommon.emit({"a": 1})
+        finally:
+            sys.stdout = old
+
     def test_feishu_stale(self):
         orig = B.now_bj
         B.now_bj = lambda: B.datetime(2026, 12, 4, 10, 40, tzinfo=sbcommon.BJ)

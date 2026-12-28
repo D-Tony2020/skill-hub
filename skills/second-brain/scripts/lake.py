@@ -324,9 +324,10 @@ def _identity_env(repo: Path) -> dict:
 
 
 def ff_checkout(repo: Path, branch: str = "main") -> bool:
-    """克隆检出的是 <branch> 时，快进到上次 fetch 到的远端。工作区里的改动只要和远端内容一致（比如刚推上去的
-    state 文件）也算干净；有别的改动、或检出的不是这个分支，就什么都不做。"""
-    if _out(_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)) != branch:
+    """克隆检出的是 <branch>（云端检出的是 claude/ 开头的分支或游离的提交，也算）时，快进到上次 fetch 到的远端。工作区里的改动只要和远端内容一致（比如刚推上去的
+    state 文件）也算干净；有别的改动、或检出的是别的分支，就什么都不做。只快进，不会丢提交。"""
+    cur = _out(_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False))
+    if cur not in (branch, "HEAD") and not cur.startswith("claude/"):
         return False
     st = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all", check=False)
     if st.returncode != 0:
@@ -457,8 +458,8 @@ def trigger_sync(repo: Path, branch: str = "main", wait: int = 300, fresh: int =
         fetch(repo, branch)
         ls = _last_ct(repo, branch, grep=SYNC_SUBJECT)
         if ls and ls >= last_trig:
-            ff_checkout(repo, branch)
-            return {"status": "synced", "waited": int(time.time() - start), "last_sync": when(ls)}
+            return {"status": "synced", "waited": int(time.time() - start), "last_sync": when(ls),
+                    "checked_out": ff_checkout(repo, branch)}
     return {"status": "timeout", "waited": int(time.time() - start), "last_sync": when(last_sync)}
 
 

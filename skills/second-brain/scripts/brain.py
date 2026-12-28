@@ -962,6 +962,8 @@ def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None)
             if not r.get("ev") or not EV_FORMAT.match(r["ev"]):
                 errors.append(f"evidence/refs.jsonl:{n} ev 字段格式不对：{r.get('ev')}")
                 continue
+            if r["ev"].startswith("ev:voice/") and not str(r.get("ts") or "").startswith(r["ev"].split("/")[1]):
+                errors.append(f"evidence/refs.jsonl:{n} 录音引用的 ts 要写成 {r['ev'].split('/')[1]} HH:MM")
             missing = [k for k in ("source", "kind", "note", "visibility") if k not in r]
             if missing:
                 errors.append(f"evidence/refs.jsonl:{n} 缺字段 {missing}")

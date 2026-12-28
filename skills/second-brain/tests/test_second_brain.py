@@ -896,6 +896,10 @@ class TestValidateGuards(Base):
         (self.repo / "projects/jy/timeline.md").write_text("---\nid: tl-jy\ntype: timeline\nvisibility: private\nas_of: 2026-12-28T10:00+08:00\n---\n\n"
                                                            "- 【陈述·张三】已排三次 ← ev:claude/abcdefgh（12-28 被取代）\n", encoding="utf-8")
         self.assertNotIn("删掉了引用", self.errors())
+        voice = {"ev": "ev:voice/2026-12-28/1432-abcd1234", "source": "voice", "kind": "录音", "note": "x", "visibility": "private"}
+        for ts, bad in (("1432-abcd1234 14:32", True), ("2026-12-28 14:32", False)):
+            (self.repo / "evidence/refs.jsonl").write_text(json.dumps(ref) + "\n" + json.dumps({**voice, "ts": ts}) + "\n", encoding="utf-8")
+            self.assertEqual("录音引用的 ts" in self.errors(), bad)
 
     def test_auto_parts_need_no_log(self):
         (self.repo / "me").mkdir(exist_ok=True)

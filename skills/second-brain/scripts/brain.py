@@ -458,6 +458,9 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
     lines += ["", "## 3. Claude 会话（当天有动静的）", ""] + (sess_lines or ["- 无"])
     lines += ["", "## 4. 飞书（当天增量）", ""] + fei_lines
     lines += ["", "## 5. 录音（本机过滤后的每日卡）", ""] + V.digest_section(L.ACTIVE, date, _voice_seen(new, date))
+    seen = load_status().get("voice_seen") or {}
+    late = V.late_items(L.ACTIVE, date, seen)
+    lines += V.late_section(late)
     lines += ["", "## 6. 到期和过期（脚本按今天的日期算的）", ""] + K.digest_section(repo, now_bj().date(), mode)
     lines += ["", "## 7. 仓库现状", ""]
     for p in sorted((repo / "projects").glob("*/card.md")):
@@ -474,7 +477,8 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
                 "cards": [p.relative_to(repo).as_posix() for p in cards], "lake_cards": lake_cards,
                 "brain_lake": str(L.ACTIVE) if L.ACTIVE else None, "sessions": sess_ids,
                 "feishu": fei_counts, "feishu_status": feishu_st, "lake": lake_meta,
-                "lake_head": _git_head(L.ACTIVE) if L.ACTIVE else None}
+                "lake_head": _git_head(L.ACTIVE) if L.ACTIVE else None,
+                "voice_seen": V.seen_after(L.ACTIVE, date, seen, late) if L.ACTIVE else None}
     (run / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return {"status": "ok", "digest": str(digest), "bytes": digest.stat().st_size, "cards": len(cards) + len(lake_cards),
             "sessions": len(sess_ids), "feishu": fei_counts}
@@ -1315,6 +1319,8 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True,
         if date in comp:
             comp[date].update(lake_head=man.get("lake_head"), brain_head=_git_head(brain_repo(cfg)))
             save_status(compiled=comp)
+        if man.get("voice_seen"):   # 列进这次编译输入的录音条目，下次不再当"晚到"的列
+            save_status(voice_seen=man["voice_seen"])
     report.update(ok=brain_ok, finished=fmt(now_bj()))
     if not brain_ok:
         report["error"] = c.get("error") or "知识仓库没有推送成功"

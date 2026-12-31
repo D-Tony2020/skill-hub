@@ -207,13 +207,18 @@ def due_block(rows: list[dict], today: Date) -> str:
     return "\n".join(lines + [AUTO_END])
 
 
-def refresh_now(repo: Path, today: Date) -> bool:
+def _reminders(rows, cfg):
+    import voice
+    return voice.reminder_rows(rows, cfg=cfg)
+
+
+def refresh_now(repo: Path, today: Date, cfg=None) -> bool:
     """重算 now.md 的到期提醒。还没有台账就不动；没有标记的，插在第一个二级标题前面。"""
     p = Path(repo) / "now.md"
     if not p.exists() or not (Path(repo) / COMMITMENTS).exists():
         return False
     text = p.read_text(encoding="utf-8")
-    block = due_block(load(repo, COMMITMENTS), today)
+    block = due_block(_reminders(load(repo, COMMITMENTS), cfg), today)
     if AUTO_START in text and AUTO_END in text:
         new = text[:text.index(AUTO_START)] + block + text[text.index(AUTO_END) + len(AUTO_END):]
     else:
@@ -351,10 +356,10 @@ def stale(repo: Path, today: Date) -> list[dict]:
     return out
 
 
-def digest_section(repo: Path, today: Date, mode: str, limit: int = 25) -> list[str]:
+def digest_section(repo: Path, today: Date, mode: str, limit: int = 25, cfg=None) -> list[str]:
     """编译输入里「到期和过期」这一节。增量只给到期的承诺，定稿再给过期扫描的清单。"""
     rows = load(repo, COMMITMENTS)
-    d = due_items(rows, today)
+    d = due_items(_reminders(rows, cfg), today)
     lines = [f"- 承诺台账：{len(rows)} 条，未完成 {sum(1 for r in rows if r.get('status') == 'open')} 条，"
              f"逾期 {len(d['overdue'])} 条，{SOON_DAYS} 天内到期 {len(d['soon'])} 条。"]
     lines += [f"  - `{r['id']}` " + _due_line(r, today)[2:] for r in (d["soon"] + d["overdue"])[:limit]]
@@ -368,10 +373,10 @@ def digest_section(repo: Path, today: Date, mode: str, limit: int = 25) -> list[
     return lines
 
 
-def probes(repo: Path, today: Date, n: int = 2) -> list[dict]:
+def probes(repo: Path, today: Date, n: int = 2, cfg=None) -> list[dict]:
     """给定稿探针加的两类题：到期的承诺问得到吗；过期的说法会不会被当成现状。"""
     out = []
-    d = due_items(load(repo, COMMITMENTS), today)
+    d = due_items(_reminders(load(repo, COMMITMENTS), cfg), today)
     for r in (d["soon"] + d["overdue"])[:1]:
         out.append({"ev": r["evidence"][0], "kind": "承诺", "where": COMMITMENTS, "author": r["owner"], "ts": r["due"],
                     "snippet": f"{r['owner']} 要做的「{r['what']}」哪天到期、现在怎么样了？"})

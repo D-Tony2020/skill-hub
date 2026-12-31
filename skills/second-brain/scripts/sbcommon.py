@@ -77,6 +77,25 @@ DEFAULTS = {
     "kb_script": "~/fde-feishu-skills/skills/feishu-kb/scripts/kb.py",
     "claude_projects": "~/.claude/projects",
     "exports_dir": "~/.second-brain/claude-exports",  # claude.ai 导出包放这里，每日任务自动解析
+    "voice_history": True,
+    "voice_names": "model",                 # rules / model / both，待登记机构识别
+    "voice_due": True,
+    "voice_fill": True,
+    "voice_fill_due": True,                # 只补台账中依据一致的空到期日
+    "voice_unclaimed": True,
+    "voice_fix_owner": True,
+    "voice_output_names": True,
+    "voice_match_replacement": False,
+    "voice_restore_owner": True,
+    "voice_current_speaker": True,
+    "voice_numbered_unknown": True,
+    "voice_rescan": False,
+    "voice_merge_legacy": False,
+    "voice_local_colleague": True,
+    "voice_shallow_history": True,
+    "voice_resegment": True,
+    "voice_hold_legacy": True,
+    "voice_legacy_anchor": True,
     "owner": "",                            # 写进 author 字段的名字，默认取系统用户名
     "cards_since": "",                      # 只给这天以后的会话补写会话卡（YYYY-MM-DD），init 时写入
     "card_idle_hours": 2,                   # 会话闲置多久算结束（兜底补卡用）
@@ -546,3 +565,61 @@ def clean_child_env(extra: dict | None = None) -> dict:
     env["SECOND_BRAIN_CHILD"] = "1"
     env.update(extra or {})
     return env
+
+
+def deny_patterns(repo: Path) -> list[tuple[str, re.Pattern]]:
+    pats = [(f"内置规则 {i + 1}", p) for i, p in enumerate(SECRET_PATTERNS)]
+    pats += [("键值形式的密钥", SECRET_KV), ("中文密码", SECRET_ZH), ("手机号", PHONE), ("证件号", IDCARD)]
+    for i, raw in enumerate((yaml_file(repo / ".brain" / "redact.yml") or {}).get("deny_patterns") or []):
+        try:
+            pats.append((f"redact.yml 第 {i + 1} 条", re.compile(str(raw))))
+        except re.error:
+            pass
+    return pats
+
+
+class OutputRules:
+    """脚本和 validate 共用同一套逐行检查，无需将内容写入日志。"""
+    def __init__(self, repo):
+        self.deny = deny_patterns(repo)
+        self.aliases = load_aliases(repo)
+        self.blocked = 0
+        self.pending = set()
+
+    def problem(self, line):
+        for name, pat in self.deny:
+            if pat.search(line) and MASK not in line:
+                return f"命中密钥/敏感规则（{name}），内容不在报告里重复"
+        if find_real_names(line, self.aliases):
+            return "出现客户或人员真名（对照 .brain/local/aliases.yml 换成代号）"
+        return None
+
+    def ledger_line(self, row):
+        line = json.dumps({k: v for k, v in row.items() if k != "_n"}, ensure_ascii=False)
+        if self.problem(line):
+            self.blocked += 1
+            self.pending.update(row["evidence"])
+            return None
+        return line + "\n"
+
+    def reference(self, ref):
+        line = json.dumps(ref, ensure_ascii=False)
+        if not self.problem(line):
+            return line
+        self.blocked += 1
+        safe = dict(ref, note=BLOCKED_TEXT, author="", container="", url="")
+        line = json.dumps(safe, ensure_ascii=False)
+        if self.problem(line):
+            self.pending.add(ref["ev"])
+            return None
+        return line
+
+    def display(self, line):
+        if not self.problem(line):
+            return line
+        self.blocked += 1
+        _, sep, refs = line.rpartition(" ← ")
+        return "- " + BLOCKED_TEXT + (sep + refs if sep else "")
+
+
+BLOCKED_TEXT = "（内容已遮挡，见录音卡）"

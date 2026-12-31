@@ -38,14 +38,15 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sbcommon import (MASK, PHONE, IDCARD, SB_HOME, SECRET_KV, SECRET_PATTERNS, SECRET_ZH, SKILL_DIR, FileLock,  # noqa: E402
-                      brain_repo, clean_child_env, clip, day_bounds, emit, find_claude_bin, find_real_names, fmt,
+from sbcommon import (OutputRules, deny_patterns as _deny_patterns, SB_HOME, SKILL_DIR, FileLock,  # noqa: E402
+                      brain_repo, clean_child_env, clip, day_bounds, emit, find_claude_bin, fmt,
                       iso_min, lake_db, load_aliases, load_config, load_project_map, log_line, meta_get, now_bj,
                       parse_ts, path_of, project_for_chat, sanitize_for_brain, save_config, yaml_file, yaml_load,
                       aliases_file)
@@ -462,7 +463,7 @@ def prepare(cfg: dict, date: str, mode: str = "final", since: dict | None = None
     seen = load_status().get("voice_seen") or {}
     late = V.late_items(L.ACTIVE, date, seen)
     lines += V.late_section(late)
-    lines += ["", "## 6. 到期和过期（脚本按今天的日期算的）", ""] + K.digest_section(repo, now_bj().date(), mode)
+    lines += ["", "## 6. 到期和过期（脚本按今天的日期算的）", ""] + K.digest_section(repo, now_bj().date(), mode, cfg=cfg)
     lines += ["", "## 7. 仓库现状", ""]
     for p in sorted((repo / "projects").glob("*/card.md")):
         fm = read_frontmatter(p) or {}
@@ -615,12 +616,13 @@ def _append_refs(repo: Path, refs: list[dict]) -> int:
                 have.add(json.loads(line).get("ev"))
             except ValueError:
                 pass
-    new = [r for r in refs if r["ev"] not in have]
+    rules = OutputRules(repo)
+    new = [line for r in refs if r["ev"] not in have and (line := rules.reference(r))]
     if new:
         text = f.read_text(encoding="utf-8") if f.exists() else ""
         if text and not text.endswith("\n"):
             text += "\n"
-        text += "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in new)
+        text += "".join(line + "\n" for line in new)
         f.write_text(text, encoding="utf-8", newline="\n")
     return len(new)
 
@@ -723,17 +725,6 @@ def read_frontmatter(p: Path) -> dict | None:
         return None
 
 
-def _deny_patterns(repo: Path) -> list[tuple[str, re.Pattern]]:
-    pats = [(f"内置规则 {i + 1}", p) for i, p in enumerate(SECRET_PATTERNS)]
-    pats += [("键值形式的密钥", SECRET_KV), ("中文密码", SECRET_ZH), ("手机号", PHONE), ("证件号", IDCARD)]
-    for i, raw in enumerate((yaml_file(repo / ".brain" / "redact.yml") or {}).get("deny_patterns") or []):
-        try:
-            pats.append((f"redact.yml 第 {i + 1} 条", re.compile(str(raw))))
-        except re.error:
-            pass
-    return pats
-
-
 def _porcelain(repo: Path) -> tuple[list[str], list[str]]:
     """工作区相对 HEAD 的改动：（新增或修改的路径, 删掉的路径，含重命名前的旧路径）。"""
     r = git(repo, "status", "--porcelain", "-uall", "-z")
@@ -767,7 +758,7 @@ def _head_text(repo: Path, rel: str) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def _source_for(ev: str, kb, lake) -> G.Source | None:
+def _source_for(ev: str, kb, lake, cfg=None) -> G.Source | None:
     """一条证据的原文，用来核对硬锚点。湖里查不到、或者这类来源离线核验不了（Granola、本机文件），返回 None。"""
     m = re.match(r"ev:([^/]+)/(.+)$", ev)
     if not m:
@@ -799,12 +790,15 @@ def _source_for(ev: str, kb, lake) -> G.Source | None:
         rows = lake.execute("SELECT ts, body FROM items WHERE container=?", (sid,)).fetchall()
         segs = [(x["body"] or "", G.parse_day(x["ts"]), True) for x in rows]
     elif src == "voice":
-        hit = V.find_item(L.ACTIVE, rest)
-        segs = [(f"{hit[1]['text']} {hit[1]['due']} {hit[1]['due_text']}", G.parse_day(hit[0]), True)] if hit else []
+        hit = V.find_item(L.ACTIVE, rest, cfg)
+        if not hit or hit[1].get("summary_masked"):
+            return None  # 引用仍能定位，但没有可供硬锚点核验的摘要。
+        day, item = hit
+        segs = [(f"{item['text']} {item.get('due', '')} {item.get('due_text', '')}", G.parse_day(day), True)]
     return G.Source(segs) if segs else None
 
 
-def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, errors: list, warnings: list) -> None:
+def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, errors: list, warnings: list, cfg=None) -> None:
     """0.5.0 起的护栏：日志、改动幅度、删除声明、标记、进展分级、体积、硬锚点。只看这一轮新增或改动的行。"""
     changed, deleted = _porcelain(repo)
     log_added: list[str] = []
@@ -885,7 +879,7 @@ def _guard_checks(repo: Path, targets: list[Path], all_files: bool, kb, lake, er
                 continue
             for ev in evs:
                 if ev not in sources:
-                    sources[ev] = _source_for(ev, kb, lake)
+                    sources[ev] = _source_for(ev, kb, lake, cfg)
             if any(sources[ev] is None for ev in evs):
                 continue   # 有一条依据核验不了（Granola、本机文件、湖里没有），整行不查
             errs, warns = G.anchor_problems(line, [sources[ev] for ev in evs])
@@ -920,7 +914,7 @@ def _resolve_ev(cfg: dict, ev: str, kb, lake) -> str | None:
         ok = lake.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
         return None if ok else f"Claude 会话湖里找不到 {ev}"
     if src == "voice" and L.ACTIVE:
-        return None if V.find_item(L.ACTIVE, rest) else f"brain-lake 的录音卡里找不到 {ev}"
+        return None if V.find_item(L.ACTIVE, rest, cfg) else f"brain-lake 的录音卡里找不到 {ev}"
     if src == "local":
         p = Path(os.path.expanduser(rest.split("@")[0]))
         if not p.is_absolute():
@@ -937,8 +931,7 @@ def _exempt(rel: str) -> bool:
 
 def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None) -> dict:
     repo = brain_repo(cfg)
-    aliases = load_aliases(repo)
-    deny = _deny_patterns(repo)
+    rules = OutputRules(repo)
     errors, warnings = [], []
     all_md = [p for p in repo.rglob("*.md") if ".git" not in p.parts and ".brain" not in p.parts]
     if paths:
@@ -1018,13 +1011,9 @@ def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None)
             if lost:
                 errors.append(f"{rel}：引用没有登记到 evidence/refs.jsonl：{'、'.join(lost[:5])}")
         for n, line in enumerate(text.splitlines(), 1):
-            for name, pat in deny:
-                if pat.search(line) and MASK not in line:
-                    errors.append(f"{rel}:{n} 命中密钥/敏感规则（{name}），内容不在报告里重复")
-                    break
-        for real in find_real_names(text, aliases):
-            line_no = next((i for i, l in enumerate(text.splitlines(), 1) if real in l), 0)
-            errors.append(f"{rel}:{line_no} 出现客户或人员真名（对照 .brain/local/aliases.yml 换成代号）")
+            problem = rules.problem(line)
+            if problem:
+                errors.append(f"{rel}:{n} {problem}")
     # 新登记的引用要能在本机湖里解析
     new_refs = []
     if refs_file.exists():
@@ -1036,7 +1025,7 @@ def validate(cfg: dict, all_files: bool = False, paths: list[str] | None = None)
     if L.ACTIVE and not aliases_file(repo):
         warnings.append("brain-lake 里没有 config/aliases.yml：客户真名检查没有生效")
     try:
-        _guard_checks(repo, targets, all_files, kb, lake, errors, warnings)
+        _guard_checks(repo, targets, all_files, kb, lake, errors, warnings, cfg)
         for ev in new_refs:
             if L.ACTIVE and ev.startswith("ev:local/"):
                 warnings.append(f"{ev}：本机文件引用在云端核验不了，只查了格式")
@@ -1293,7 +1282,306 @@ def cloud_prepare(cfg: dict, date: str | None = None, intraday: bool = False, mo
 def refresh_auto(cfg: dict) -> dict:
     """重算脚本负责的部分：now.md 的到期提醒、每日个人上下文 me/today.md。都按真正的今天算，补编往日也一样。"""
     repo = brain_repo(cfg)
-    return {"now": K.refresh_now(repo, now_bj().date()), "today": V.render_today(repo, L.ACTIVE, now_bj())}
+    return {"now": K.refresh_now(repo, now_bj().date(), cfg), "today": V.render_today(repo, L.ACTIVE, now_bj(), cfg)}
+
+
+def voice_guard_scope(date):
+    try:
+        state = load_status()
+        # 通用读取器在损坏或不可读时返回空字典，不能当作首次运行覆盖。
+        if not state:
+            try:
+                state = json.loads(L.state_path().read_bytes())
+            except FileNotFoundError:
+                pass
+        if "voice_guard_since" not in state:
+            save_status(voice_guard_since=date)
+            return date
+        since = state["voice_guard_since"]
+        if not K.DAY.fullmatch(since) or not K._day(since):
+            raise ValueError("护栏起始日无效")
+        return since
+    except Exception as exc:
+        V.warning("录音护栏起始日", exc)
+        return None
+
+
+def voice_writable(row, previous, since):
+    if not since:
+        return not previous or row != {k: v for k, v in previous.items() if k != "_n"}
+    match = re.match(r"^c-(\d{4})(\d{2})(\d{2})-", row["id"])
+    days = [K._day(row.get("updated"))]
+    if match:
+        days.append(K._day("-".join(match.groups())))
+    return any(day and day.isoformat() >= since for day in days)
+
+
+def fix_voice_owners(repo, cfg, report=None):
+    path = repo / K.COMMITMENTS
+    if not path.exists():
+        return 0
+    rules = cfg.get("_output") or OutputRules(repo)
+    clean = V.output_filter(repo, cfg)
+    old = {r["id"]: r for r in K.parse_jsonl(_head_text(repo, K.COMMITMENTS))[0]}
+    text = path.read_bytes().decode()
+    lines = text.splitlines(keepends=True)
+    count = 0
+    for row in K.parse_jsonl(text)[0]:
+        n = row.pop("_n") - 1
+        previous = old.get(row["id"])
+        since = cfg.get("_voice_since")
+        if (since and previous and not row.get("voice_auto") and cfg.get("voice_restore_owner", True)
+                and any(row.get(k) != previous.get(k) for k in ("owner", "to"))):
+            continue
+        if voice_writable(row, previous, since):
+            owner = V.corrected_owner(row, L.ACTIVE, cfg)
+        else:
+            # 无日期旧格式不批改。仅重试起始日曾核验异常的同一份录音行。
+            if (not since or row.get("updated") or re.match(r"^c-\d{8}-", row["id"])
+                    or not row.get("evidence")
+                    or not all(e.startswith(f"ev:voice/{since}/") for e in row["evidence"])):
+                continue
+            version = V.digest(since, row)
+            try:
+                owner = V.corrected_owner(row, L.ACTIVE, cfg)
+            except Exception:
+                save_status(voice_undated_retry=version)
+                raise
+            if load_status().get("voice_undated_retry") != version:
+                continue
+            # 缺日期不能写台账。异常恢复只在护栏状态登记待认领，不保存称呼。
+            save_status(voice_undated_retry=None, voice_undated_unclaimed=version if owner else None)
+            if owner and report is not None:
+                report["owners_pending"] = report.get("owners_pending", 0) + 1
+            continue
+        if owner:
+            row["owner"] = owner
+            if owner in (cfg.get("owner"), "本人") or (row.get("to") or "").strip() == owner:
+                row["to"] = V.corrected_recipient(row, owner, L.ACTIVE, cfg)
+            for key in ("owner", "to", "what", "due_text"):
+                if row.get(key):
+                    row[key] = clean(row[key])
+            if cfg.get("voice_restore_owner", True):
+                row["voice_auto"] = V.owner_stamp(row)
+            if line := rules.ledger_line(row):
+                lines[n] = line
+                count += 1
+    if count:
+        replace_text(path, "".join(lines))
+    return count
+
+
+def replace_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with f:
+            f.write(text.encode())
+        Path(f.name).replace(path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
+def same_commitment(row, candidate):
+    def normalized(text):
+        return re.sub(r"\s+", "", text or "").rstrip("。.!！")
+    if "内容没有上传" in candidate["what"]:
+        return False
+    return (row.get("status") == "open" and row.get("owner") in {candidate["owner"], "本人", "主人"}
+            and normalized(row.get("what")) == normalized(candidate["what"])
+            and all((row.get(k) or "") == candidate[k] for k in ("to", "due"))
+            and (bool(candidate["due"]) or normalized(row.get("due_text")) == normalized(candidate["due_text"])))
+
+
+def fill_voice(repo, cfg, date):
+    counts = {"added": 0, "merged": 0}
+    if not L.ACTIVE:
+        return counts
+    path = repo / K.COMMITMENTS
+    refs = repo / "evidence/refs.jsonl"
+    text = path.read_bytes().decode() if path.exists() else ""
+    original_refs = refs.read_bytes().decode() if refs.exists() else ""
+    rows, errors = K.parse_jsonl(text)
+    if errors:
+        raise ValueError("台账格式错误")
+    lines = text.splitlines(keepends=True)
+    previous = {r["id"]: r for r in K.parse_jsonl(_head_text(repo, K.COMMITMENTS))[0]}
+    used = {r["id"] for r in rows}
+    cited = {}
+    for r in rows:
+        for ev in r["evidence"]:
+            if ev.startswith("ev:voice/"):
+                day, _, iid = ev[9:].partition("/")
+                cited.setdefault(day, set()).add(iid)
+    registered = {r.get("ev") for r in K.parse_jsonl(original_refs)[0]}
+    additions = []
+    rules = cfg.get("_output") or OutputRules(repo)
+    clean = V.output_filter(repo, cfg)
+    seq = 1
+    prefix = "c-" + date.replace("-", "") + "-"
+    start = cfg.get("_voice_since") if cfg.get("voice_rescan", True) else None
+    for card in sorted((L.ACTIVE / V.DAYS_DIR).glob("*.json")):
+        day = card.stem
+        if day < (start or date) or not K.DAY.fullmatch(day) or not K._day(day):
+            continue
+        current = V._items(V.load_day(L.ACTIVE, day) or {})
+        covered = V.covered_ids(L.ACTIVE, day, current, cited.get(day, set()), cfg)
+        for item in current.values():
+            if item.get("kind") != "承诺" or item.get("who") != "本人":
+                continue
+            if V.hold_legacy(item, cfg):
+                continue
+            ev = V.ev_of(day, item)
+            if item["id"] in covered:
+                continue
+            fields = {k: clean(item.get(k) or "") for k in ("text", "to", "due_text")}
+            if V.numbered_speaker(fields["to"], cfg):
+                fields["to"] = "不明"
+            due = item.get("due") or ""
+            if not EV_FORMAT.fullmatch(ev) or not fields["text"] or (due and not (K.DAY.fullmatch(due) and K._day(due))):
+                raise ValueError("录音条目格式错误")
+            candidate = dict(owner=cfg.get("owner") or "本人", what=fields["text"], to=fields["to"],
+                             due=due, due_text=fields["due_text"], status="open", evidence=[ev], updated=date)
+            matches = [r for r in rows if same_commitment(r, candidate)]
+            if len(matches) == 1:
+                row = matches[0]
+                fields_now = {k:v for k,v in row.items() if k != "_n"}
+                if not voice_writable(fields_now, previous.get(row["id"]), cfg.get("_voice_since")):
+                    continue
+                row = dict(row, evidence=[*row["evidence"], ev])
+            else:
+                while f"{prefix}{seq:02d}" in used:
+                    seq += 1
+                row = dict(candidate, id=f"{prefix}{seq:02d}", _n=len(lines)+1)
+                if cfg.get("voice_restore_owner", True):
+                    row["voice_auto"] = V.owner_stamp(row)
+            line = rules.ledger_line(row)
+            if not line:
+                continue
+            if ev not in registered:
+                ref = dict(ev=ev, source="voice", kind="录音", container="随身录音", url="",
+                           ts=day+" "+(item.get("time") or "00:00"), author=clean(candidate["owner"]),
+                           note="本人承诺", visibility="private")
+                ref_line = rules.reference(ref)
+                if not ref_line:
+                    continue
+                additions.append(ref_line)
+            if len(matches) == 1:
+                matches[0].update(row)
+                counts["merged"] += 1
+            else:
+                used.add(row["id"])
+                rows.append(row)
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append("")
+                counts["added"] += 1
+            lines[row["_n"]-1] = line
+    if any(counts.values()):
+        if additions:
+            replace_text(refs, (original_refs.rstrip("\n")+"\n" if original_refs else "")+"\n".join(additions)+"\n")
+        replace_text(path, "".join(lines))
+    return counts
+
+
+def fill_voice_due(repo, cfg):
+    """只补所有录音依据都能核到同一天的空日期，保留未动行的原始字节。"""
+    path = repo / K.COMMITMENTS
+    if not path.exists():
+        return 0
+    text = path.read_bytes().decode()
+    lines = text.splitlines(keepends=True)
+    since = cfg.get("_voice_since")
+    previous = {} if since else {r["id"]: r for r in K.parse_jsonl(_head_text(repo, K.COMMITMENTS))[0]}
+    dates = {}
+    rules = cfg.get("_output") or OutputRules(repo)
+    clean = V.output_filter(repo, cfg)
+    count = 0
+    for row in K.parse_jsonl(text)[0]:
+        n = row.pop("_n") - 1
+        evidence = row.get("evidence") or []
+        if (str(row.get("due") or "").strip() or not evidence
+                or not all(isinstance(ev, str) and ev.startswith("ev:voice/") for ev in evidence)
+                or not voice_writable(row, previous.get(row["id"]), since)):
+            continue
+        for ev in evidence:
+            if ev not in dates:
+                hit = V.reminder_item(L.ACTIVE, ev, cfg)
+                dates[ev] = str((hit or {}).get("due") or "")
+        found = {dates[ev] for ev in evidence}
+        if len(found) != 1:
+            continue
+        due = found.pop()
+        if not K.DAY.fullmatch(due) or not K._day(due):
+            continue
+        stamped = row.get("voice_auto") == V.owner_stamp(row)
+        row["due"] = due
+        for key in ("owner", "to", "what", "due_text"):
+            if row.get(key):
+                row[key] = clean(row[key])
+        if stamped:
+            row["voice_auto"] = V.owner_stamp(row)
+        if line := rules.ledger_line(row):
+            lines[n] = line
+            count += 1
+    if count:
+        replace_text(path, "".join(lines))
+    return count
+
+
+def voice_guards(cfg, date):
+    # 每道护栏独立恢复工作区，保留会话刚写的内容和前一道护栏的结果。
+    results = {}
+    guards = ("voice_fix_owner", "voice_fill", "voice_fill_due")
+    if not L.ACTIVE or not any(cfg.get(k, True) for k in guards):
+        return results
+    rules = cfg.get("_output") or OutputRules(brain_repo(cfg))
+    cfg = dict(cfg, _voice_since=voice_guard_scope(cfg.get("_voice_since") or date), _output=rules)
+    for key in guards:
+        if not cfg.get(key, True) or not L.ACTIVE:
+            continue
+        snapshot = {}
+        try:
+            repo = brain_repo(cfg)
+            paths = [repo / K.COMMITMENTS, log_path(repo)]
+            if key == "voice_fill":
+                paths.append(repo / "evidence/refs.jsonl")
+            snapshot = {p: p.read_bytes() if p.exists() else None for p in paths}
+            if key == "voice_fix_owner":
+                written = fix_voice_owners(repo, cfg, results)
+                change = {"owners_written": written}
+                results["owners_fixed"] = written + results.get("owners_pending", 0)
+                summary = f"修正录音承诺归属 {written} 条"
+            elif key == "voice_fill_due":
+                change = {"due_filled": fill_voice_due(repo, cfg)}
+                summary = f"补齐录音到期日 {change['due_filled']} 条"
+            else:
+                retry = load_status().get("voice_fill_retry") if cfg["_voice_since"] else None
+                change = fill_voice(repo, cfg, min(date, retry or date))
+                if retry:
+                    save_status(voice_fill_retry=None)
+                summary = f"补收录音承诺 {change['added']} 条，合并依据 {change['merged']} 条"
+            if any(change.values()):
+                append_log(repo, "增量", summary)
+            results.update(change)
+        except Exception as exc:
+            V.warning(key, exc)
+            if key == "voice_fill" and cfg["_voice_since"]:
+                try:
+                    save_status(voice_fill_retry=min(date, load_status().get("voice_fill_retry") or date))
+                except Exception as error:
+                    V.warning("记录漏收重试", error)
+            results.setdefault("warnings", []).append(key)
+            for path, original in snapshot.items():
+                try:
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    elif not path.exists() or path.read_bytes() != original:
+                        replace_text(path, original.decode())
+                except OSError as err:
+                    V.warning("恢复录音护栏写入", err)
+    results["output_blocked"] = rules.blocked
+    return results
 
 
 def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True, intraday: bool = False) -> dict:
@@ -1303,12 +1591,17 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True,
     if not man:
         return {"status": "error", "error": f"没有 {date} 的编译输入，先运行 cloud-daily / cloud-prepare"}
     report = {"date": date, "started": fmt(now_bj()), "steps": {}}
-    refresh_auto(cfg)
+    rules = OutputRules(brain_repo(cfg))
+    auto = dict(cfg, _output=rules)
+    guard = voice_guards(auto, date)
+    refresh_auto(auto)
+    guard["output_blocked"] = rules.blocked
+    report["steps"]["voice"] = guard
     v = validate(cfg)
     (RUNS / date / "validate.json").write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
     report["steps"]["validate"] = {k: v[k] for k in ("ok", "checked", "new_refs")}
     if not v["ok"]:
-        return {"status": "error", "step": "validate", "error": f"校验没过（{len(v['errors'])} 处），没有提交；改好后再运行 cloud-finish",
+        return {"voice": guard, "status": "error", "step": "validate", "error": f"校验没过（{len(v['errors'])} 处），没有提交；改好后再运行 cloud-finish",
                 "errors": v["errors"][:30], "warnings": v["warnings"][:10]}
     try:
         c = commit(cfg, date, push=push, runner="cloud")
@@ -1328,7 +1621,7 @@ def cloud_finish(cfg: dict, date: str, push: bool = True, explicit: bool = True,
     if not brain_ok:
         report["error"] = c.get("error") or "知识仓库没有推送成功"
     save_status(last_cloud=report)
-    out = {"status": "ok" if brain_ok else "error", "date": date, "brain": c}
+    out = {"status": "ok" if brain_ok else "error", "date": date, "brain": c, "voice": guard}
     probes = RUNS / date / "probes.json"
     if man.get("mode") == "final":
         out["probe"] = json.loads(probes.read_text(encoding="utf-8")).get("stats") if probes.exists() else "定稿没有记录探针自测"
@@ -1409,7 +1702,7 @@ def probe_sample(cfg: dict, date: str, n: int = 8) -> dict:
         picked.append({k: v for k, v in c.items() if k not in ("score", "group")})
         if len(picked) >= n:
             break
-    picked += K.probes(repo, now_bj().date())
+    picked += K.probes(repo, now_bj().date(), cfg=cfg)
     out = {"status": "ok", "date": date, "candidates": len(cands), "count": len(picked), "items": picked}
     (RUNS / date).mkdir(parents=True, exist_ok=True)
     (RUNS / date / "probe-sample.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
